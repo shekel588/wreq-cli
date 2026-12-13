@@ -446,6 +446,19 @@ fn banner(args: &Args, emulation: &wreq::Emulation) {
     println!("  Usage: wreq [OPTIONS] <URL>      Help: wreq --help");
 }
 
+struct SystemDnsFallback;
+
+impl wreq::dns::Resolve for SystemDnsFallback {
+    fn resolve(&self, name: wreq::dns::Name) -> wreq::dns::Resolving {
+        Box::pin(async move {
+            use std::net::ToSocketAddrs;
+            let addrs: Vec<SocketAddr> = (name.as_str(), 0).to_socket_addrs()?.collect();
+            let iter: wreq::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 fn build_doh_resolver(
     spec: &str,
     strict: bool,
@@ -471,7 +484,7 @@ fn build_doh_resolver(
     let builder = if strict {
         builder
     } else {
-        builder.fallback(wreq::dns::GaiResolver::new())
+        builder.fallback(SystemDnsFallback)
     };
     builder
         .build()
