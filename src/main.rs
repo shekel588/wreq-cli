@@ -468,8 +468,12 @@ fn build_doh_resolver(
             .into());
         }
     };
+    let builder = if strict {
+        builder
+    } else {
+        builder.fallback(wreq::dns::GaiResolver::new())
+    };
     builder
-        .strict(strict)
         .build()
         .map_err(|e| format!("failed to build DoH resolver for '{spec}': {e}").into())
 }
@@ -801,7 +805,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|e| format!("cannot read --cacert '{ca_path}': {e}"))?;
             store_builder = store_builder.add_stack_pem_certs(&pem);
         } else {
-            store_builder = store_builder.add_der_certs(chromium_roots::TLS_SERVER_ROOT_CERTS.iter().copied());
+            store_builder = store_builder.add_der_certs(
+                chromium_roots::TLS_SERVER_ROOT_CERTS
+                    .iter()
+                    .map(AsRef::as_ref),
+            );
         }
         if let Some(ref vhost) = args.verify_host {
             store_builder = store_builder.verify_host(vhost.as_str());
