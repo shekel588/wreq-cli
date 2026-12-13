@@ -2,6 +2,22 @@
 
 Notable changes to wreq-cli. Format follows [Keep a Changelog](https://keepachangelog.com/); versions track `Cargo.toml` / release tags.
 
+## [6.0.0-rc.31.4] — 2026-12-13
+
+### Added
+- Default browser profile upgraded to **Chrome 157** (`Profile::Chrome157` from upstream `wreq-util`, including `image/jxl` in `Accept`, sorted `chromium-roots 0.1.3` Trust Anchor IDs, `X25519MLKEM768`, `mldsa44/65/87` + GREASE sigalgs, explicit `TLS13_AES_FIRST`, and `EchGrease::Aead(AES_128_GCM)`).
+- `--doh <cloudflare|google|quad9|alidns|dnspod|https://...>` and `--doh-strict`: native DNS-over-HTTPS resolution with bootstrap IPs via `wreq_util::dns::DohResolver`.
+- `--verify-host <HOST>`: verify server TLS certificate against a specific DNS name or IP address independent of the request URL host (`CertStoreBuilder::verify_host`).
+- `--tls-server-padding <BYTES>`: request TLS 1.3 `EncryptedExtensions` server padding (extension 4832).
+- `-e weighted` (`Emulation::weighted_random` based on StatCounter browser market share) and `-e random` (`Emulation::random`), plus `-e safari_26.4`, `-e opera_131`, `-e chrome_154`.
+
+### Changed
+- Synced upstream `wreq`, `wreq-util`, `btls`, `http2`, and `netty` to latest `main` (`ClientBuilder::tls_verify`, `netty` transport backend, BoringSSL `0.20260929.0`).
+- Default `-e firefox` now uses `Firefox 152` and `-e edge` uses `Edge 148`.
+
+### Removed
+- Removed all ANSI color escape sequences and the `--no-color` flag for 100% clean plain-text agent compatibility.
+
 ## [6.0.0-rc.31.2] — 2026-10-21
 
 ### Changed

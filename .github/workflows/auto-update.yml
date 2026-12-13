@@ -33,7 +33,7 @@ jobs:
 
       - name: Update upstream git dependencies
         run: |
-          cargo update -p wreq -p wreq-util -p btls -p btls-sys -p tokio-btls
+          cargo update -p wreq -p wreq-util -p btls -p btls-sys -p tokio-btls -p http2 -p netty
 
       - name: Analyze diff (Signal vs Noise)
         id: check

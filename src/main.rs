@@ -13,6 +13,7 @@ use wreq::tls::keylog::KeyLog;
 use wreq::tls::trust::{CertStore, Identity};
 use wreq::tls::TlsVersion;
 use wreq::{Client, IntoEmulation, NoProxy, Proxy};
+use wreq_util::dns::{DohProvider, DohResolver};
 use wreq_util::{Emulation, Platform, Profile};
 
 #[derive(Parser, Debug)]
@@ -21,7 +22,7 @@ use wreq_util::{Emulation, Platform, Profile};
     version,
     about = "Fast stealth HTTP client — behaves 100% identically to Chrome by default (TLS, HTTP/2, headers & order)",
     after_help = "Default Chrome behavior:\n  \
-        By default, `wreq <URL>` acts identically to a real Chrome browser on your OS:\n  \
+        By default, `wreq <URL>` acts identically to a real Chrome 157 browser on your OS:\n  \
         it sends the exact Chrome TLS ClientHello (JA3/JA4 + Chromium Trust Anchor IDs),\n  \
         HTTP/2 SETTINGS/WINDOW_UPDATE/PRIORITY frames, the full set and exact order of\n  \
         standard Chrome headers (User-Agent, Sec-CH-UA*, Sec-Fetch-*, Accept*, etc.),\n  \
@@ -38,9 +39,9 @@ struct Args {
     #[arg(short = 'X', long = "method", alias = "request")]
     method: Option<String>,
 
-    /// Fingerprint override. Default: Chrome profile matching the host OS (already enabled).
+    /// Fingerprint override. Default: Chrome 157 profile matching the host OS (already enabled).
     /// Do not pass -e on Windows (or any host): it is enabled by default.
-    /// Use only to cross-impersonate: firefox | safari | edge | chrome_137.
+    /// Use only to cross-impersonate: firefox | safari | edge | chrome_154 | chrome_137 | weighted | random.
     #[arg(
         short = 'e',
         long = "emulation",
@@ -89,15 +90,19 @@ struct Args {
     #[arg(short = 'v', long = "verbose", alias = "include")]
     include_headers: bool,
 
-    /// Disable ANSI color badges on status codes and errors (also respects NO_COLOR env)
-    #[arg(long = "no-color")]
-    no_color: bool,
-
     /// Pin a hostname to one or more fixed IPs, curl-style:
     /// "host:ip", "host:port:ip", or "host:port:ip1,ip2" (repeatable).
     /// Port is kept for curl compatibility; put non-default ports in the URL itself.
     #[arg(long = "resolve")]
     resolve: Vec<String>,
+
+    /// Resolve hostnames via DNS-over-HTTPS (cloudflare | google | quad9 | alidns | dnspod | https://...)
+    #[arg(long = "doh", alias = "doh-url")]
+    doh: Option<String>,
+
+    /// Disable system DNS fallback when DNS-over-HTTPS (--doh) query fails
+    #[arg(long = "doh-strict")]
+    doh_strict: bool,
 
     /// Skip TLS certificate and hostname verification (self-signed / stale-cert origins)
     #[arg(short = 'k', long = "insecure")]
@@ -107,9 +112,17 @@ struct Args {
     #[arg(long = "no-verify-hostname")]
     no_verify_hostname: bool,
 
+    /// Verify peer TLS certificate against a specific DNS name or IP (independent of URL host)
+    #[arg(long = "verify-host")]
+    verify_host: Option<String>,
+
     /// Disable TLS Server Name Indication (SNI)
     #[arg(long = "no-sni", alias = "no-tls-sni")]
     no_sni: bool,
+
+    /// Request TLS 1.3 EncryptedExtensions padding from server (extension 4832, bytes)
+    #[arg(long = "tls-server-padding")]
+    tls_server_padding: Option<u16>,
 
     /// Write TLS session keys to file (NSS Key Log format for Wireshark).
     /// Also respects SSLKEYLOGFILE environment variable if set.
@@ -281,132 +294,184 @@ fn platform_name(platform: Platform) -> String {
         Platform::Windows => "Windows".into(),
         Platform::MacOS => "macOS".into(),
         Platform::Linux => "Linux".into(),
+        Platform::Android => "Android".into(),
+        Platform::IOS => "iOS".into(),
         _ => "host OS".into(),
     }
 }
 
 fn profile_label(profile: &Profile) -> String {
     match profile {
+        Profile::Chrome157 => "Chrome 157".into(),
         Profile::Chrome154 => "Chrome 154".into(),
         Profile::Chrome137 => "Chrome 137".into(),
-        Profile::Firefox136 => "Firefox 136".into(),
         Profile::Firefox152 => "Firefox 152".into(),
+        Profile::Firefox136 => "Firefox 136".into(),
+        Profile::Safari26_4 => "Safari 26.4".into(),
         Profile::Safari26 => "Safari 26".into(),
-        Profile::Edge137 => "Edge 137".into(),
         Profile::Edge148 => "Edge 148".into(),
+        Profile::Edge137 => "Edge 137".into(),
+        Profile::Opera131 => "Opera 131".into(),
         Profile::OkHttp5 => "OkHttp 5".into(),
-        _ => "custom profile".into(),
+        _ => format!("{profile:?}"),
+    }
+}
+
+enum EmulationChoice {
+    Fixed(Profile, Platform),
+    WeightedRandom,
+    UniformRandom,
+}
+
+fn classify_emulation(explicit: Option<&str>) -> EmulationChoice {
+    let norm = explicit.map(|s| s.trim().to_ascii_lowercase());
+    match norm.as_deref() {
+        None | Some("chrome" | "default" | "etalon" | "chrome_157" | "chrome157") => {
+            EmulationChoice::Fixed(Profile::Chrome157, host_platform())
+        }
+        Some("chrome_154" | "chrome154") => {
+            EmulationChoice::Fixed(Profile::Chrome154, host_platform())
+        }
+        Some("chrome_137" | "chrome137") => {
+            EmulationChoice::Fixed(Profile::Chrome137, host_platform())
+        }
+        Some("firefox" | "firefox_152" | "firefox152") => {
+            EmulationChoice::Fixed(Profile::Firefox152, host_platform())
+        }
+        Some("firefox_136" | "firefox136") => {
+            EmulationChoice::Fixed(Profile::Firefox136, host_platform())
+        }
+        Some("safari" | "safari_26" | "safari26") => {
+            EmulationChoice::Fixed(Profile::Safari26, Platform::MacOS)
+        }
+        Some("safari_26.4" | "safari26.4" | "safari_26_4" | "safari264") => {
+            EmulationChoice::Fixed(Profile::Safari26_4, Platform::MacOS)
+        }
+        Some("edge" | "edge_148" | "edge148") => {
+            EmulationChoice::Fixed(Profile::Edge148, host_platform())
+        }
+        Some("edge_137" | "edge137") => {
+            EmulationChoice::Fixed(Profile::Edge137, host_platform())
+        }
+        Some("opera" | "opera_131" | "opera131") => {
+            EmulationChoice::Fixed(Profile::Opera131, host_platform())
+        }
+        Some("okhttp" | "okhttp_5" | "okhttp5") => {
+            EmulationChoice::Fixed(Profile::OkHttp5, Platform::Android)
+        }
+        Some("weighted" | "weighted-random" | "weighted_random") => EmulationChoice::WeightedRandom,
+        Some("random" | "rand") => EmulationChoice::UniformRandom,
+        Some(_) => EmulationChoice::Fixed(Profile::Chrome157, host_platform()),
     }
 }
 
 fn select_profile(explicit: Option<&str>) -> (Profile, Platform) {
-    let norm = explicit.map(|s| s.trim().to_ascii_lowercase());
-    match norm.as_deref() {
-        None | Some("chrome" | "default" | "etalon" | "chrome_154" | "chrome154") => {
-            (Profile::Chrome154, host_platform())
+    match classify_emulation(explicit) {
+        EmulationChoice::Fixed(profile, platform) => (profile, platform),
+        EmulationChoice::WeightedRandom | EmulationChoice::UniformRandom => {
+            (Profile::Chrome157, host_platform())
         }
-        Some("chrome_137" | "chrome137") => (Profile::Chrome137, host_platform()),
-        Some("firefox" | "firefox_136" | "firefox136") => (Profile::Firefox136, host_platform()),
-        Some("firefox_152" | "firefox152") => (Profile::Firefox152, host_platform()),
-        Some("safari" | "safari_26" | "safari26") => (Profile::Safari26, Platform::MacOS),
-        Some("edge" | "edge_137" | "edge137") => (Profile::Edge137, host_platform()),
-        Some("edge_148" | "edge148") => (Profile::Edge148, host_platform()),
-        Some("okhttp" | "okhttp_5" | "okhttp5") => (Profile::OkHttp5, Platform::Android),
-        Some(_) => (Profile::Chrome154, host_platform()),
     }
 }
 
 fn resolve_emulation(explicit: Option<&str>) -> Emulation {
-    let (profile, platform) = select_profile(explicit);
-
-    Emulation::builder()
-        .profile(profile)
-        .platform(platform)
-        .build()
+    match classify_emulation(explicit) {
+        EmulationChoice::Fixed(profile, platform) => Emulation::builder()
+            .profile(profile)
+            .platform(platform)
+            .build(),
+        EmulationChoice::WeightedRandom => Emulation::weighted_random(),
+        EmulationChoice::UniformRandom => Emulation::random(),
+    }
 }
 
-fn colors_enabled(no_color_flag: bool) -> bool {
-    !no_color_flag && std::env::var_os("NO_COLOR").is_none()
-}
-
-/// Format HTTP status line with an inverted ANSI color badge on the status code digits:
-/// - 2xx (200..=299) -> Green background, black bold text (`\x1b[1;30;42m 200 \x1b[0m`)
-/// - 1xx / 3xx (100..=199, 300..=399) -> Yellow background, black bold text (`\x1b[1;30;43m 302 \x1b[0m`)
-/// - 4xx / 5xx (400..=599) -> Red background, black bold text (`\x1b[1;30;41m 404 \x1b[0m`)
-fn format_status_line(version: wreq::Version, status: wreq::StatusCode, use_color: bool) -> String {
+fn format_status_line(version: wreq::Version, status: wreq::StatusCode) -> String {
     let code = status.as_u16();
     let reason = status.canonical_reason().unwrap_or("");
-    if !use_color {
-        return if reason.is_empty() {
-            format!("{version:?} {code}")
-        } else {
-            format!("{version:?} {code} {reason}")
-        };
-    }
-
-    let badge_ansi = match code {
-        200..=299 => "\x1b[1;30;42m",
-        100..=199 | 300..=399 => "\x1b[1;30;43m",
-        _ => "\x1b[1;30;41m",
-    };
-
     if reason.is_empty() {
-        format!("{version:?} {badge_ansi} {code} \x1b[0m")
+        format!("{version:?} {code}")
     } else {
-        format!("{version:?} {badge_ansi} {code} \x1b[0m {reason}")
+        format!("{version:?} {code} {reason}")
     }
 }
 
-/// Format CLI error message with an inverted ANSI badge:
-/// - Yellow (`CERT`) for TLS/certificate verification issues
-/// - Red (`ERR`) for transport, timeout, or argument errors
-fn format_error_line(msg: &str, use_color: bool) -> String {
-    if !use_color {
-        return format!("wreq: {msg}");
-    }
-    let lower = msg.to_ascii_lowercase();
-    let is_cert = lower.contains("certificate")
-        || lower.contains("cert")
-        || lower.contains("unknown issuer")
-        || lower.contains("self signed")
-        || lower.contains("self-signed")
-        || lower.contains("hostname mismatch");
-    if is_cert {
-        format!("wreq: \x1b[1;30;43m CERT \x1b[0m {msg}")
-    } else {
-        format!("wreq: \x1b[1;30;41m ERR \x1b[0m {msg}")
-    }
+fn format_error_line(msg: &str) -> String {
+    format!("wreq: {msg}")
 }
 
-fn banner(args: &Args, profile: &Profile, platform: Platform) {
-    let name = profile_label(profile);
-    let source = match (&args.emulation, name.as_str()) {
-        (None, _) => "default",
-        (Some(e), "custom profile") => e.as_str(),
-        (Some(_), _) => "-e override",
+fn banner(args: &Args, emulation: &wreq::Emulation) {
+    let active_desc = match classify_emulation(args.emulation.as_deref()) {
+        EmulationChoice::Fixed(profile, platform) => {
+            let name = profile_label(&profile);
+            let source = if args.emulation.is_none() {
+                "default"
+            } else {
+                "-e override"
+            };
+            format!("{} on {}   [{}]", name, platform_name(platform), source)
+        }
+        EmulationChoice::WeightedRandom => {
+            let ua = emulation
+                .headers
+                .get(wreq::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("weighted-random");
+            format!("weighted-random (StatCounter market share)   [UA: {ua}]")
+        }
+        EmulationChoice::UniformRandom => {
+            let ua = emulation
+                .headers
+                .get(wreq::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("random");
+            format!("random profile   [UA: {ua}]")
+        }
     };
     println!(
         "wreq {} — stealth HTTP client (browser TLS & HTTP/2 impersonation)",
         env!("CARGO_PKG_VERSION")
     );
     println!();
-    println!(
-        "  Active fingerprint : {} on {}   [{}]",
-        name,
-        platform_name(platform),
-        source
-    );
-    println!("  Default behavior   : Acts identically to real Chrome on this OS.");
+    println!("  Active fingerprint : {}", active_desc);
+    println!("  Default behavior   : Acts identically to real Chrome 157 on this OS.");
     println!("                       Sends full Chrome headers & header order (User-Agent,");
-    println!("                       Sec-CH-UA*, Sec-Fetch-*, Accept*, etc.), Chrome TLS");
-    println!("                       ClientHello (with Chromium Trust Anchor IDs), and HTTP/2");
-    println!("                       frames. Follows redirects and persists session cookies.");
-    println!("  Overrides          : Do not pass -e on Windows — Chrome is already active.");
-    println!("                       Flags like -A, -H, --http1.1, --tlsv1.2, --raw, -nf");
+    println!("                       Sec-CH-UA*, Sec-Fetch-*, Accept* with image/jxl, etc.),");
+    println!("                       Chrome TLS ClientHello (with Chromium Trust Anchor IDs),");
+    println!("                       and HTTP/2 frames. Follows redirects and persists cookies.");
+    println!("  Overrides          : Do not pass -e on Windows — Chrome 157 is already active.");
+    println!("                       Flags like -A, -H, --http1.1, --tlsv1.2, --raw, -nf, --doh");
     println!("                       override the corresponding Chrome default only when");
     println!("                       passed explicitly.");
     println!();
     println!("  Usage: wreq [OPTIONS] <URL>      Help: wreq --help");
+}
+
+fn build_doh_resolver(
+    spec: &str,
+    strict: bool,
+) -> Result<DohResolver, Box<dyn std::error::Error>> {
+    let trimmed = spec.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let builder = match lower.as_str() {
+        "cloudflare" | "cf" | "1.1.1.1" => DohResolver::builder().provider(DohProvider::Cloudflare),
+        "google" | "8.8.8.8" => DohResolver::builder().provider(DohProvider::Google),
+        "quad9" | "9.9.9.9" => DohResolver::builder().provider(DohProvider::Quad9),
+        "alidns" | "ali" => DohResolver::builder().provider(DohProvider::AliDns),
+        "dnspod" | "tencent" => DohResolver::builder().provider(DohProvider::DnsPod),
+        _ if lower.starts_with("https://") || lower.starts_with("http://") => {
+            DohResolver::builder().endpoint(trimmed)
+        }
+        _ => {
+            return Err(format!(
+                "invalid --doh '{spec}', expected cloudflare, google, quad9, alidns, dnspod, or an https:// DoH URL"
+            )
+            .into());
+        }
+    };
+    builder
+        .strict(strict)
+        .build()
+        .map_err(|e| format!("failed to build DoH resolver for '{spec}': {e}").into())
 }
 
 fn parse_ip_list(ips_str: &str, port: u16) -> Option<Vec<SocketAddr>> {
@@ -630,15 +695,10 @@ fn parse_urlencoded_items(
 
 fn main() -> std::process::ExitCode {
     let args = Args::parse();
-    let use_color = colors_enabled(args.no_color);
-    match run(args, use_color) {
+    match run(args) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "{}",
-                format_error_line(&e.to_string(), use_color)
-            );
+            let _ = writeln!(std::io::stderr(), "{}", format_error_line(&e.to_string()));
             std::process::ExitCode::FAILURE
         }
     }
@@ -664,12 +724,11 @@ fn fail(what: &str, e: &(dyn std::error::Error + 'static)) -> Box<dyn std::error
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn run(args: Args, use_color: bool) -> Result<(), Box<dyn std::error::Error>> {
+async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut emulation = resolve_emulation(args.emulation.as_deref()).into_emulation();
 
     let Some(mut url) = args.url.clone() else {
-        let (profile, platform) = select_profile(args.emulation.as_deref());
-        banner(&args, &profile, platform);
+        banner(&args, &emulation);
         return Ok(());
     };
 
@@ -691,13 +750,16 @@ async fn run(args: Args, use_color: bool) -> Result<(), Box<dyn std::error::Erro
     };
 
     // Emulation's TlsOptions min/max takes priority over ClientBuilder::tls_min/max_version,
-    // so update both when the user explicitly requests a TLS version boundary.
+    // so update both when the user explicitly requests a TLS version boundary or server padding.
     if let Some(ref mut tls_opts) = emulation.tls_options {
         if let Some(v) = min_tls {
             tls_opts.min_tls_version = Some(v);
         }
         if let Some(v) = max_tls {
             tls_opts.max_tls_version = Some(v);
+        }
+        if let Some(pad) = args.tls_server_padding {
+            tls_opts.server_padding = Some(pad);
         }
     }
 
@@ -709,9 +771,9 @@ async fn run(args: Args, use_color: bool) -> Result<(), Box<dyn std::error::Erro
 
     if args.insecure {
         builder = builder
-            .tls_cert_verification(false)
+            .tls_verify(false)
             .tls_verify_hostname(false);
-    } else if args.no_verify_hostname {
+    } else if args.no_verify_hostname || args.verify_host.is_some() {
         builder = builder.tls_verify_hostname(false);
     }
 
@@ -732,11 +794,21 @@ async fn run(args: Args, use_color: bool) -> Result<(), Box<dyn std::error::Erro
         builder = builder.tls_keylog(KeyLog::from_env());
     }
 
-    if let Some(ref ca_path) = args.cacert {
-        let pem = fs::read(ca_path)
-            .map_err(|e| format!("cannot read --cacert '{ca_path}': {e}"))?;
-        let store = CertStore::from_pem_stack(&pem)
-            .map_err(|e| fail(&format!("invalid --cacert '{ca_path}'"), &e))?;
+    if args.cacert.is_some() || args.verify_host.is_some() {
+        let mut store_builder = CertStore::builder();
+        if let Some(ref ca_path) = args.cacert {
+            let pem = fs::read(ca_path)
+                .map_err(|e| format!("cannot read --cacert '{ca_path}': {e}"))?;
+            store_builder = store_builder.add_stack_pem_certs(&pem);
+        } else {
+            store_builder = store_builder.add_der_certs(chromium_roots::TLS_SERVER_ROOT_CERTS.iter().copied());
+        }
+        if let Some(ref vhost) = args.verify_host {
+            store_builder = store_builder.verify_host(vhost.as_str());
+        }
+        let store = store_builder
+            .build()
+            .map_err(|e| fail("invalid TLS certificate store (--cacert/--verify-host)", &e))?;
         builder = builder.tls_cert_store(store);
     }
 
@@ -754,6 +826,11 @@ async fn run(args: Args, use_color: bool) -> Result<(), Box<dyn std::error::Erro
                 .map_err(|e| fail("invalid PKCS#12 client identity (--cert)", &e))?
         };
         builder = builder.tls_identity(identity);
+    }
+
+    if let Some(ref doh_spec) = args.doh {
+        let resolver = build_doh_resolver(doh_spec, args.doh_strict)?;
+        builder = builder.dns_resolver(resolver);
     }
 
     // Group --resolve overrides by host so multiple flags or comma-separated IPs
@@ -1031,7 +1108,7 @@ async fn run(args: Args, use_color: bool) -> Result<(), Box<dyn std::error::Erro
 
     if args.head_only || args.include_headers {
         let mut stderr = std::io::stderr().lock();
-        let _ = writeln!(stderr, "{}", format_status_line(version, status, use_color));
+        let _ = writeln!(stderr, "{}", format_status_line(version, status));
         for (k, v) in headers.iter() {
             let _ = writeln!(stderr, "{}: {}", k, v.to_str().unwrap_or(""));
         }
@@ -1107,24 +1184,98 @@ mod tests {
     }
 
     #[test]
-    fn test_status_and_error_ansi_badges() {
-        let ok_line = format_status_line(wreq::Version::HTTP_2, wreq::StatusCode::OK, true);
-        assert!(ok_line.contains("\x1b[1;30;42m 200 \x1b[0m OK"));
+    fn test_plain_text_status_and_error_no_ansi() {
+        let ok_line = format_status_line(wreq::Version::HTTP_2, wreq::StatusCode::OK);
+        assert_eq!(ok_line, "HTTP/2.0 200 OK");
+        assert!(!ok_line.contains("\x1b["));
 
-        let redir_line = format_status_line(wreq::Version::HTTP_2, wreq::StatusCode::FOUND, true);
-        assert!(redir_line.contains("\x1b[1;30;43m 302 \x1b[0m Found"));
+        let redir_line = format_status_line(wreq::Version::HTTP_2, wreq::StatusCode::FOUND);
+        assert_eq!(redir_line, "HTTP/2.0 302 Found");
+        assert!(!redir_line.contains("\x1b["));
 
-        let err_line = format_status_line(wreq::Version::HTTP_2, wreq::StatusCode::FORBIDDEN, true);
-        assert!(err_line.contains("\x1b[1;30;41m 403 \x1b[0m Forbidden"));
+        let err_line = format_status_line(wreq::Version::HTTP_2, wreq::StatusCode::FORBIDDEN);
+        assert_eq!(err_line, "HTTP/2.0 403 Forbidden");
+        assert!(!err_line.contains("\x1b["));
 
-        let plain_line = format_status_line(wreq::Version::HTTP_2, wreq::StatusCode::OK, false);
-        assert_eq!(plain_line, "HTTP/2.0 200 OK");
+        let cert_err = format_error_line("request failed: certificate verify failed");
+        assert_eq!(cert_err, "wreq: request failed: certificate verify failed");
+        assert!(!cert_err.contains("\x1b["));
 
-        let cert_err = format_error_line("request failed: certificate verify failed", true);
-        assert!(cert_err.contains("\x1b[1;30;43m CERT \x1b[0m"));
+        let net_err = format_error_line("request failed: connection refused");
+        assert_eq!(net_err, "wreq: request failed: connection refused");
+        assert!(!net_err.contains("\x1b["));
+    }
 
-        let net_err = format_error_line("request failed: connection refused", true);
-        assert!(net_err.contains("\x1b[1;30;41m ERR \x1b[0m"));
+    #[test]
+    fn test_default_chrome_157_tls_and_headers_compliance() {
+        let (profile, _) = select_profile(None);
+        assert_eq!(profile, Profile::Chrome157);
+
+        let emu = resolve_emulation(None).into_emulation();
+        let tls = emu.tls_options.expect("Chrome 157 must have TLS options");
+
+        assert!(tls.grease_enabled);
+        assert_eq!(tls.grease_sigalgs_enabled, Some(true));
+        assert!(tls.permute_extensions);
+        assert!(tls.pre_shared_key);
+        assert!(tls.alps_use_new_codepoint);
+        assert_eq!(tls.min_tls_version, Some(TlsVersion::TLS_1_2));
+        assert_eq!(tls.max_tls_version, Some(TlsVersion::TLS_1_3));
+        assert_eq!(
+            tls.ech_grease,
+            Some(wreq::tls::EchGrease::Aead(
+                wreq::tls::EchGreaseAead::AES_128_GCM
+            ))
+        );
+        assert_eq!(
+            tls.tls13_cipher_list.as_deref(),
+            Some(
+                [
+                    wreq::tls::Tls13Cipher::AES_128_GCM_SHA256,
+                    wreq::tls::Tls13Cipher::AES_256_GCM_SHA384,
+                    wreq::tls::Tls13Cipher::CHACHA20_POLY1305_SHA256,
+                ]
+                .as_slice()
+            )
+        );
+
+        let trust_anchors = tls.trust_anchors.expect("Chrome 157 must send trust_anchors");
+        assert!(!trust_anchors.is_empty());
+
+        let ua = emu
+            .headers
+            .get(wreq::header::USER_AGENT)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(ua.contains("Chrome/157.0.0.0"));
+
+        let sec_ch_ua = emu.headers.get("sec-ch-ua").unwrap().to_str().unwrap();
+        assert!(sec_ch_ua.contains("\"Google Chrome\";v=\"157\""));
+
+        let accept = emu
+            .headers
+            .get(wreq::header::ACCEPT)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(accept.contains("image/jxl"));
+    }
+
+    #[test]
+    fn test_doh_and_random_emulation_builders() {
+        assert!(build_doh_resolver("cloudflare", false).is_ok());
+        assert!(build_doh_resolver("google", true).is_ok());
+        assert!(build_doh_resolver("quad9", false).is_ok());
+        assert!(build_doh_resolver("https://cloudflare-dns.com/dns-query", true).is_ok());
+        assert!(build_doh_resolver("invalid-provider", false).is_err());
+
+        let weighted = resolve_emulation(Some("weighted")).into_emulation();
+        assert!(weighted.tls_options.is_some());
+        assert!(!weighted.headers.is_empty());
+
+        let random = resolve_emulation(Some("random")).into_emulation();
+        assert!(random.tls_options.is_some());
     }
 
     #[test]
@@ -1161,6 +1312,172 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_wire_client_hello_matches_chrome_157_fingerprint() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let mut emu = resolve_emulation(None).into_emulation();
+        let expected_trust_anchors = emu
+            .tls_options
+            .as_ref()
+            .unwrap()
+            .trust_anchors
+            .clone()
+            .unwrap()
+            .into_owned();
+
+        // Also verify server_padding extension 4832 is emitted when configured
+        emu.tls_options.as_mut().unwrap().server_padding = Some(0);
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = Client::builder()
+            .emulation(emu)
+            .no_proxy()
+            .resolve_to_addrs("example.com", [addr])
+            .build()
+            .unwrap();
+
+        let connect_task = tokio::spawn(async move {
+            let _ = client
+                .get(format!("https://example.com:{}/", addr.port()))
+                .send()
+                .await;
+        });
+
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 2048];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0, "EOF before ClientHello complete");
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.len() >= 9 {
+                let hs_len =
+                    ((buf[6] as usize) << 16) | ((buf[7] as usize) << 8) | (buf[8] as usize);
+                if buf.len() >= 9 + hs_len {
+                    break;
+                }
+            }
+        }
+        drop(stream);
+        let _ = connect_task.await;
+
+        // TLS record header: 0x16 (Handshake), 0x03 0x01 (TLS 1.0 legacy record), length
+        assert_eq!(buf[0], 0x16);
+        assert_eq!(buf[5], 0x01); // HandshakeType::ClientHello
+
+        let hs_len = ((buf[6] as usize) << 16) | ((buf[7] as usize) << 8) | (buf[8] as usize);
+        let mut hello = &buf[9..9 + hs_len];
+
+        // client_version (0x0303 = TLS 1.2) + 32-byte random
+        assert_eq!(&hello[0..2], &[0x03, 0x03]);
+        hello = &hello[34..];
+
+        // session_id (32 bytes in TLS 1.3 middlebox compatibility mode)
+        let sid_len = hello[0] as usize;
+        assert_eq!(sid_len, 32);
+        hello = &hello[1 + sid_len..];
+
+        // cipher_suites
+        let cs_len = u16::from_be_bytes([hello[0], hello[1]]) as usize;
+        let cs_bytes = &hello[2..2 + cs_len];
+        hello = &hello[2 + cs_len..];
+        let mut ciphers: Vec<u16> = cs_bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        // First cipher is GREASE (0x?a?a)
+        assert_eq!(ciphers[0] & 0x0f0f, 0x0a0a);
+        ciphers.remove(0);
+        // Chrome 157 exact cipher suite list (15 suites, TLS 1.3 AES-128, AES-256, CHACHA20 first)
+        assert_eq!(
+            ciphers,
+            vec![
+                0x1301, 0x1302, 0x1303, // TLS 1.3 suites
+                0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, // ECDHE AEAD
+                0xc013, 0xc014, // ECDHE CBC
+                0x009c, 0x009d, 0x002f, 0x0035, // RSA
+            ]
+        );
+
+        // compression_methods (1 byte: 0x00)
+        let comp_len = hello[0] as usize;
+        assert_eq!(&hello[1..1 + comp_len], &[0x00]);
+        hello = &hello[1 + comp_len..];
+
+        // extensions
+        let ext_total_len = u16::from_be_bytes([hello[0], hello[1]]) as usize;
+        let mut exts = &hello[2..2 + ext_total_len];
+        let mut seen_exts = Vec::new();
+        let mut wire_trust_anchors: Option<Vec<u8>> = None;
+        let mut wire_groups: Vec<u16> = Vec::new();
+        let mut wire_sigalgs: Vec<u16> = Vec::new();
+
+        while !exts.is_empty() {
+            let ext_type = u16::from_be_bytes([exts[0], exts[1]]);
+            let ext_len = u16::from_be_bytes([exts[2], exts[3]]) as usize;
+            let ext_data = &exts[4..4 + ext_len];
+            exts = &exts[4 + ext_len..];
+            seen_exts.push(ext_type);
+
+            match ext_type {
+                10 => {
+                    // supported_groups
+                    let list_len = u16::from_be_bytes([ext_data[0], ext_data[1]]) as usize;
+                    wire_groups = ext_data[2..2 + list_len]
+                        .chunks_exact(2)
+                        .map(|b| u16::from_be_bytes([b[0], b[1]]))
+                        .collect();
+                }
+                13 => {
+                    // signature_algorithms
+                    let list_len = u16::from_be_bytes([ext_data[0], ext_data[1]]) as usize;
+                    wire_sigalgs = ext_data[2..2 + list_len]
+                        .chunks_exact(2)
+                        .map(|b| u16::from_be_bytes([b[0], b[1]]))
+                        .collect();
+                }
+                51764 => {
+                    // trust_anchors
+                    let list_len = u16::from_be_bytes([ext_data[0], ext_data[1]]) as usize;
+                    wire_trust_anchors = Some(ext_data[2..2 + list_len].to_vec());
+                }
+                _ => {}
+            }
+        }
+
+        // Verify supported_groups: GREASE + X25519MLKEM768 (0x11ec) + X25519 (0x001d) + P-256 (0x0017) + P-384 (0x0018)
+        assert_eq!(wire_groups[0] & 0x0f0f, 0x0a0a);
+        assert_eq!(&wire_groups[1..], &[0x11ec, 0x001d, 0x0017, 0x0018]);
+
+        // Verify signature_algorithms: mldsa44 (0x0904), mldsa65 (0x0905), mldsa87 (0x0906) + classic + trailing GREASE
+        assert_eq!(&wire_sigalgs[0..3], &[0x0904, 0x0905, 0x0906]);
+        assert_eq!(wire_sigalgs.last().unwrap() & 0x0f0f, 0x0a0a);
+
+        // Verify key Chrome 157 extensions are present:
+        // 0 (SNI), 27 (compress_certificate), 17613 (ALPS new codepoint), 51764 (trust_anchors), 65037 (ECH GREASE), 4832 (server_padding)
+        for req_ext in [0u16, 27, 17613, 51764, 65037, 4832] {
+            assert!(
+                seen_exts.contains(&req_ext),
+                "missing required Chrome 157 TLS extension {req_ext}"
+            );
+        }
+
+        assert_eq!(wire_trust_anchors.unwrap(), expected_trust_anchors);
+    }
+
     #[test]
     fn test_clap_curl_flags_parsing() {
         let args = Args::try_parse_from([
@@ -1184,6 +1501,13 @@ mod tests {
             "--tls-max",
             "1.3",
             "--no-sni",
+            "--verify-host",
+            "example.com",
+            "--tls-server-padding",
+            "0",
+            "--doh",
+            "cloudflare",
+            "--doh-strict",
             "--raw",
             "--noproxy",
             "-b",
@@ -1214,6 +1538,10 @@ mod tests {
         assert!(args.tlsv1_2);
         assert_eq!(args.tls_max.as_deref(), Some("1.3"));
         assert!(args.no_sni);
+        assert_eq!(args.verify_host.as_deref(), Some("example.com"));
+        assert_eq!(args.tls_server_padding, Some(0));
+        assert_eq!(args.doh.as_deref(), Some("cloudflare"));
+        assert!(args.doh_strict);
         assert!(args.raw);
         assert_eq!(args.noproxy.as_deref(), Some("*"));
         assert_eq!(args.cookies, vec!["sid=123"]);
