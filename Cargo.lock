@@ -1658,7 +1658,7 @@ dependencies = [
 
 [[package]]
 name = "wreq-cli"
-version = "6.0.0-rc.31.3"
+version = "6.0.0-rc.31.4"
 dependencies = [
  "chromium-roots",
  "clap",
