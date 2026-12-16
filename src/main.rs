@@ -1,11 +1,15 @@
+use bytes::Bytes;
 use clap::Parser;
+use http::header::{HeaderMap, HeaderName, HeaderValue};
+use http_body_util::{BodyExt, Full};
+use netty::ext::OnPreserveHeaderCallback;
 use std::fs::{self, File};
 use std::io::Write;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use wreq::cookie::Jar;
+use wreq::cookie::{CookieStore, Cookies, Jar};
 use wreq::multipart::{Form as MultipartForm, Part as MultipartPart};
 use wreq::redirect::Policy as RedirectPolicy;
 use wreq::retry::Policy as RetryPolicy;
@@ -264,9 +268,19 @@ struct Args {
     #[arg(long = "http2", alias = "http2-only")]
     http2_only: bool,
 
+    /// Force HTTP/3 over QUIC (Chrome QUIC transport parameters + HTTP/3 SETTINGS/PRIORITY_UPDATE)
+    #[arg(long = "http3", aliases = ["h3", "http3-only", "quic"])]
+    http3_only: bool,
+
     /// Restrict client and redirects to HTTPS only
     #[arg(long = "https-only")]
     https_only: bool,
+
+    /// Request context mode for default headers:
+    /// auto (navigate for GET/HEAD, cors for POST/PUT/DELETE/PATCH/body/Content-Type/X-*),
+    /// navigate (top-level document navigation), or cors/fetch/xhr (subresource API fetch).
+    #[arg(long = "mode", alias = "sec-fetch-mode-preset")]
+    mode: Option<String>,
 
     /// Bind outgoing connections to a local IP address or network interface name
     #[arg(long = "interface")]
@@ -385,6 +399,591 @@ fn resolve_emulation(explicit: Option<&str>) -> Emulation {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestContext {
+    Navigate,
+    Cors,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrowserFamily {
+    Chromium,
+    Firefox,
+    Safari,
+    OkHttp,
+}
+
+fn detect_browser_family(emulation: &wreq::Emulation) -> BrowserFamily {
+    if emulation.headers.contains_key("sec-ch-ua") {
+        BrowserFamily::Chromium
+    } else if emulation.headers.contains_key("te") {
+        BrowserFamily::Firefox
+    } else if emulation.headers.contains_key("sec-fetch-dest")
+        || emulation
+            .headers
+            .get(http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ua| ua.contains("Safari") && !ua.contains("Chrome"))
+    {
+        BrowserFamily::Safari
+    } else {
+        BrowserFamily::OkHttp
+    }
+}
+
+fn resolve_request_context(
+    args: &Args,
+    method: &str,
+    has_body_payload: bool,
+) -> Result<RequestContext, String> {
+    if let Some(ref raw_mode) = args.mode {
+        match raw_mode.trim().to_ascii_lowercase().as_str() {
+            "auto" => {}
+            "navigate" | "nav" | "document" | "doc" => return Ok(RequestContext::Navigate),
+            "cors" | "fetch" | "xhr" | "api" | "subresource" => return Ok(RequestContext::Cors),
+            other => {
+                return Err(format!(
+                    "invalid --mode '{other}', expected auto, navigate, or cors"
+                ));
+            }
+        }
+    }
+
+    let is_nav_method = matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD");
+    if !is_nav_method || has_body_payload {
+        return Ok(RequestContext::Cors);
+    }
+
+    for h in &args.headers {
+        if let Some((k, v)) = h.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_ascii_lowercase();
+            if key == "sec-fetch-mode" {
+                return if val == "navigate" {
+                    Ok(RequestContext::Navigate)
+                } else {
+                    Ok(RequestContext::Cors)
+                };
+            }
+            if matches!(
+                key.as_str(),
+                "content-type" | "authorization" | "origin" | "x-requested-with"
+            ) || key.starts_with("x-")
+            {
+                return Ok(RequestContext::Cors);
+            }
+            if key == "accept" && !val.contains("text/html") {
+                return Ok(RequestContext::Cors);
+            }
+        }
+    }
+
+    Ok(RequestContext::Navigate)
+}
+
+fn compute_sec_fetch_site(
+    target_url: &str,
+    origin_or_referer: Option<&str>,
+) -> &'static str {
+    let Some(source) = origin_or_referer else {
+        return "none";
+    };
+    let Ok(target_uri) = target_url.parse::<http::Uri>() else {
+        return "cross-site";
+    };
+    let Ok(source_uri) = source.trim().parse::<http::Uri>() else {
+        return "cross-site";
+    };
+
+    let target_scheme = target_uri.scheme_str().unwrap_or("");
+    let source_scheme = source_uri.scheme_str().unwrap_or("");
+    let target_host = target_uri.host().unwrap_or("").to_ascii_lowercase();
+    let source_host = source_uri.host().unwrap_or("").to_ascii_lowercase();
+    if target_host.is_empty() || source_host.is_empty() {
+        return "cross-site";
+    }
+
+    let eff_port = |uri: &http::Uri| -> u16 {
+        uri.port_u16().unwrap_or(match uri.scheme_str() {
+            Some("https") => 443,
+            Some("http") => 80,
+            _ => 0,
+        })
+    };
+
+    if target_scheme.eq_ignore_ascii_case(source_scheme)
+        && target_host == source_host
+        && eff_port(&target_uri) == eff_port(&source_uri)
+    {
+        return "same-origin";
+    }
+
+    let registrable = |h: &str| -> String {
+        let h = h.trim_end_matches('.');
+        let parts: Vec<&str> = h.split('.').collect();
+        if parts.len() >= 2 {
+            format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
+        } else {
+            h.to_string()
+        }
+    };
+
+    if target_scheme.eq_ignore_ascii_case(source_scheme)
+        && registrable(&target_host) == registrable(&source_host)
+    {
+        return "same-site";
+    }
+
+    "cross-site"
+}
+
+/// Apply context-specific header adjustments (Navigate vs CORS/Fetch/API) to `emulation.headers`
+/// before user `-H` headers are layered on top.
+fn apply_context_to_default_headers(
+    headers: &mut HeaderMap,
+    family: BrowserFamily,
+    context: RequestContext,
+    target_url: &str,
+    origin_or_referer: Option<&str>,
+) {
+    if context == RequestContext::Navigate || family == BrowserFamily::OkHttp {
+        return;
+    }
+
+    headers.remove("upgrade-insecure-requests");
+    headers.remove("sec-fetch-user");
+
+    headers.insert(http::header::ACCEPT, HeaderValue::from_static("*/*"));
+    if headers.contains_key("sec-fetch-site") {
+        let site = compute_sec_fetch_site(target_url, origin_or_referer);
+        headers.insert("sec-fetch-site", HeaderValue::from_static(site));
+    }
+    if headers.contains_key("sec-fetch-mode") {
+        headers.insert("sec-fetch-mode", HeaderValue::from_static("cors"));
+    }
+    if headers.contains_key("sec-fetch-dest") {
+        headers.insert("sec-fetch-dest", HeaderValue::from_static("empty"));
+    }
+    if family == BrowserFamily::Chromium && headers.contains_key("priority") {
+        headers.insert("priority", HeaderValue::from_static("u=1, i"));
+    }
+}
+
+#[derive(Clone)]
+struct StealthHeaderPreserver {
+    family: BrowserFamily,
+    context: RequestContext,
+    custom_casing: Vec<(HeaderName, Bytes)>,
+}
+
+const CHROME_H2_NAV_ORDER: &[&str] = &[
+    "cache-control",
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "sec-ch-ua-platform",
+    "upgrade-insecure-requests",
+    "user-agent",
+    "accept",
+    "sec-fetch-site",
+    "sec-fetch-mode",
+    "sec-fetch-user",
+    "sec-fetch-dest",
+    "referer",
+    "accept-encoding",
+    "accept-language",
+    "cookie",
+    "priority",
+];
+
+const CHROME_H2_CORS_ORDER: &[&str] = &[
+    "content-length",
+    "sec-ch-ua-platform",
+    "authorization",
+    "user-agent",
+    "sec-ch-ua",
+    "content-type",
+    "sec-ch-ua-mobile",
+    "accept",
+    "origin",
+    "sec-fetch-site",
+    "sec-fetch-mode",
+    "sec-fetch-dest",
+    "referer",
+    "accept-encoding",
+    "accept-language",
+    "cookie",
+    "priority",
+];
+
+const FIREFOX_H2_ORDER: &[&str] = &[
+    "user-agent",
+    "accept",
+    "accept-language",
+    "accept-encoding",
+    "content-type",
+    "content-length",
+    "referer",
+    "origin",
+    "cookie",
+    "upgrade-insecure-requests",
+    "sec-fetch-dest",
+    "sec-fetch-mode",
+    "sec-fetch-site",
+    "sec-fetch-user",
+    "priority",
+    "te",
+];
+
+const SAFARI_H2_ORDER: &[&str] = &[
+    "sec-fetch-dest",
+    "user-agent",
+    "accept",
+    "content-type",
+    "content-length",
+    "origin",
+    "referer",
+    "sec-fetch-site",
+    "sec-fetch-mode",
+    "accept-language",
+    "priority",
+    "accept-encoding",
+    "cookie",
+];
+
+const OKHTTP_H2_ORDER: &[&str] = &[
+    "accept",
+    "accept-language",
+    "content-type",
+    "content-length",
+    "cookie",
+    "user-agent",
+    "accept-encoding",
+];
+
+const CHROME_H1_NAV_ORDER: &[(&str, &[u8])] = &[
+    ("host", b"Host"),
+    ("connection", b"Connection"),
+    ("cache-control", b"Cache-Control"),
+    ("sec-ch-ua", b"sec-ch-ua"),
+    ("sec-ch-ua-mobile", b"sec-ch-ua-mobile"),
+    ("sec-ch-ua-platform", b"sec-ch-ua-platform"),
+    ("upgrade-insecure-requests", b"Upgrade-Insecure-Requests"),
+    ("user-agent", b"User-Agent"),
+    ("accept", b"Accept"),
+    ("sec-fetch-site", b"Sec-Fetch-Site"),
+    ("sec-fetch-mode", b"Sec-Fetch-Mode"),
+    ("sec-fetch-user", b"Sec-Fetch-User"),
+    ("sec-fetch-dest", b"Sec-Fetch-Dest"),
+    ("referer", b"Referer"),
+    ("accept-encoding", b"Accept-Encoding"),
+    ("accept-language", b"Accept-Language"),
+    ("cookie", b"Cookie"),
+];
+
+const CHROME_H1_CORS_ORDER: &[(&str, &[u8])] = &[
+    ("host", b"Host"),
+    ("connection", b"Connection"),
+    ("content-length", b"Content-Length"),
+    ("sec-ch-ua-platform", b"sec-ch-ua-platform"),
+    ("authorization", b"Authorization"),
+    ("user-agent", b"User-Agent"),
+    ("sec-ch-ua", b"sec-ch-ua"),
+    ("content-type", b"Content-Type"),
+    ("sec-ch-ua-mobile", b"sec-ch-ua-mobile"),
+    ("accept", b"Accept"),
+    ("origin", b"Origin"),
+    ("sec-fetch-site", b"Sec-Fetch-Site"),
+    ("sec-fetch-mode", b"Sec-Fetch-Mode"),
+    ("sec-fetch-dest", b"Sec-Fetch-Dest"),
+    ("referer", b"Referer"),
+    ("accept-encoding", b"Accept-Encoding"),
+    ("accept-language", b"Accept-Language"),
+    ("cookie", b"Cookie"),
+];
+
+const FIREFOX_H1_ORDER: &[(&str, &[u8])] = &[
+    ("host", b"Host"),
+    ("user-agent", b"User-Agent"),
+    ("accept", b"Accept"),
+    ("accept-language", b"Accept-Language"),
+    ("accept-encoding", b"Accept-Encoding"),
+    ("content-type", b"Content-Type"),
+    ("content-length", b"Content-Length"),
+    ("referer", b"Referer"),
+    ("origin", b"Origin"),
+    ("connection", b"Connection"),
+    ("cookie", b"Cookie"),
+    ("upgrade-insecure-requests", b"Upgrade-Insecure-Requests"),
+    ("sec-fetch-dest", b"Sec-Fetch-Dest"),
+    ("sec-fetch-mode", b"Sec-Fetch-Mode"),
+    ("sec-fetch-site", b"Sec-Fetch-Site"),
+    ("sec-fetch-user", b"Sec-Fetch-User"),
+    ("priority", b"Priority"),
+];
+
+const SAFARI_H1_ORDER: &[(&str, &[u8])] = &[
+    ("host", b"Host"),
+    ("content-type", b"Content-Type"),
+    ("origin", b"Origin"),
+    ("cookie", b"Cookie"),
+    ("content-length", b"Content-Length"),
+    ("connection", b"Connection"),
+    ("upgrade-insecure-requests", b"Upgrade-Insecure-Requests"),
+    ("accept", b"Accept"),
+    ("user-agent", b"User-Agent"),
+    ("referer", b"Referer"),
+    ("sec-fetch-site", b"Sec-Fetch-Site"),
+    ("sec-fetch-dest", b"Sec-Fetch-Dest"),
+    ("sec-fetch-mode", b"Sec-Fetch-Mode"),
+    ("accept-language", b"Accept-Language"),
+    ("accept-encoding", b"Accept-Encoding"),
+];
+
+const OKHTTP_H1_ORDER: &[(&str, &[u8])] = &[
+    ("accept", b"Accept"),
+    ("accept-language", b"Accept-Language"),
+    ("content-type", b"Content-Type"),
+    ("content-length", b"Content-Length"),
+    ("cookie", b"Cookie"),
+    ("host", b"Host"),
+    ("connection", b"Connection"),
+    ("accept-encoding", b"Accept-Encoding"),
+    ("user-agent", b"User-Agent"),
+];
+
+fn title_case_header_name(name: &str) -> Vec<u8> {
+    if name.starts_with("sec-ch-ua") {
+        return name.as_bytes().to_vec();
+    }
+    let mut out = Vec::with_capacity(name.len());
+    let mut capitalize = true;
+    for b in name.bytes() {
+        if b == b'-' {
+            out.push(b'-');
+            capitalize = true;
+        } else if capitalize {
+            out.push(b.to_ascii_uppercase());
+            capitalize = false;
+        } else {
+            out.push(b);
+        }
+    }
+    out
+}
+
+impl StealthHeaderPreserver {
+    fn new(family: BrowserFamily, context: RequestContext, cli_headers: &[String]) -> Self {
+        let mut custom_casing = Vec::new();
+        for h in cli_headers {
+            if let Some((k, _)) = h.split_once(':') {
+                let raw = k.trim();
+                if let Ok(hn) = HeaderName::from_bytes(raw.as_bytes()) {
+                    if let Some((_, existing)) = custom_casing.iter_mut().find(|(n, _)| *n == hn) {
+                        *existing = Bytes::copy_from_slice(raw.as_bytes());
+                    } else {
+                        custom_casing.push((hn, Bytes::copy_from_slice(raw.as_bytes())));
+                    }
+                }
+            }
+        }
+        Self {
+            family,
+            context,
+            custom_casing,
+        }
+    }
+
+    fn cased_bytes<'a>(&'a self, name: &HeaderName, default_cased: &'a [u8]) -> &'a [u8] {
+        self.custom_casing
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, b)| b.as_ref())
+            .unwrap_or(default_cased)
+    }
+}
+
+impl OnPreserveHeaderCallback for StealthHeaderPreserver {
+    fn call(&self, headers: &mut HeaderMap) {
+        if headers.len() <= 1 {
+            return;
+        }
+
+        // If a previous redirect hop converted POST -> GET and dropped Content-Type/Content-Length,
+        // ensure Chrome's navigation vs CORS order matches the current headers in `headers`.
+        let is_nav_now = headers
+            .get("sec-fetch-mode")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|m| m == "navigate");
+
+        let order: &[&str] = match self.family {
+            BrowserFamily::Chromium => {
+                if is_nav_now && self.context == RequestContext::Navigate {
+                    CHROME_H2_NAV_ORDER
+                } else {
+                    CHROME_H2_CORS_ORDER
+                }
+            }
+            BrowserFamily::Firefox => FIREFOX_H2_ORDER,
+            BrowserFamily::Safari => SAFARI_H2_ORDER,
+            BrowserFamily::OkHttp => OKHTTP_H2_ORDER,
+        };
+
+        let mut sorted = HeaderMap::with_capacity(headers.keys_len());
+        let mut custom_after_accept_inserted = false;
+
+        for &key in order {
+            let name = HeaderName::from_static(key);
+            for value in headers.get_all(&name) {
+                sorted.append(name.clone(), value.clone());
+            }
+            headers.remove(&name);
+
+            // In Chrome CORS/fetch mode, custom user headers (like X-*) sit right after
+            // User-Agent / sec-ch-ua / Content-Type / sec-ch-ua-mobile / Accept, before Sec-Fetch-*.
+            if matches!(self.family, BrowserFamily::Chromium)
+                && key == "accept"
+                && !(is_nav_now && self.context == RequestContext::Navigate)
+                && !custom_after_accept_inserted
+            {
+                custom_after_accept_inserted = true;
+                for (custom_name, _) in &self.custom_casing {
+                    if !order.contains(&custom_name.as_str()) {
+                        for value in headers.get_all(custom_name) {
+                            sorted.append(custom_name.clone(), value.clone());
+                        }
+                        headers.remove(custom_name);
+                    }
+                }
+            }
+        }
+
+        let mut prev_name: Option<HeaderName> = None;
+        for (name, value) in headers.drain() {
+            match (name, &prev_name) {
+                (Some(name), _) => {
+                    prev_name.replace(name.clone());
+                    sorted.insert(name, value);
+                }
+                (None, Some(prev_name)) => {
+                    sorted.append(prev_name, value);
+                }
+                _ => {}
+            }
+        }
+
+        std::mem::swap(headers, &mut sorted);
+    }
+
+    fn call_visit(
+        &self,
+        headers: &mut HeaderMap,
+        dst: &mut dyn FnMut(&dyn AsRef<[u8]>, &HeaderValue),
+    ) {
+        // Real Chrome, Safari, and OkHttp never send `priority` or `te: trailers` over HTTP/1.1.
+        if !matches!(self.family, BrowserFamily::Firefox) {
+            headers.remove("priority");
+        }
+        headers.remove("te");
+
+        // Real browsers always send `Connection: keep-alive` on HTTP/1.1 unless overridden.
+        if !headers.contains_key(http::header::CONNECTION) {
+            let conn_val = if matches!(self.family, BrowserFamily::OkHttp) {
+                "Keep-Alive"
+            } else {
+                "keep-alive"
+            };
+            headers.insert(
+                http::header::CONNECTION,
+                HeaderValue::from_static(conn_val),
+            );
+        }
+
+        let is_nav_now = headers
+            .get("sec-fetch-mode")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|m| m == "navigate");
+
+        let order: &[(&str, &[u8])] = match self.family {
+            BrowserFamily::Chromium => {
+                if is_nav_now && self.context == RequestContext::Navigate {
+                    CHROME_H1_NAV_ORDER
+                } else {
+                    CHROME_H1_CORS_ORDER
+                }
+            }
+            BrowserFamily::Firefox => FIREFOX_H1_ORDER,
+            BrowserFamily::Safari => SAFARI_H1_ORDER,
+            BrowserFamily::OkHttp => OKHTTP_H1_ORDER,
+        };
+
+        let mut custom_after_accept_emitted = false;
+
+        for &(key, default_cased) in order {
+            let name = HeaderName::from_static(key);
+            if name == http::header::COOKIE {
+                let mut combined = String::new();
+                for value in headers.get_all(&name) {
+                    if let Ok(s) = value.to_str() {
+                        if !combined.is_empty() {
+                            combined.push_str("; ");
+                        }
+                        combined.push_str(s);
+                    }
+                }
+                headers.remove(&name);
+                if !combined.is_empty() {
+                    if let Ok(val) = HeaderValue::from_str(&combined) {
+                        let cased = self.cased_bytes(&name, default_cased);
+                        dst(&cased, &val);
+                    }
+                }
+            } else {
+                let cased = self.cased_bytes(&name, default_cased);
+                for value in headers.get_all(&name) {
+                    dst(&cased, value);
+                }
+                headers.remove(&name);
+            }
+
+            if matches!(self.family, BrowserFamily::Chromium)
+                && key == "accept"
+                && !(is_nav_now && self.context == RequestContext::Navigate)
+                && !custom_after_accept_emitted
+            {
+                custom_after_accept_emitted = true;
+                for (custom_name, custom_bytes) in &self.custom_casing {
+                    if !order.iter().any(|(k, _)| *k == custom_name.as_str()) {
+                        for value in headers.get_all(custom_name) {
+                            dst(&custom_bytes.as_ref(), value);
+                        }
+                        headers.remove(custom_name);
+                    }
+                }
+            }
+        }
+
+        let mut prev_cased: Option<Vec<u8>> = None;
+        for (name, value) in headers.drain() {
+            match (name, &prev_cased) {
+                (Some(name), _) => {
+                    let cased = self
+                        .custom_casing
+                        .iter()
+                        .find(|(n, _)| *n == name)
+                        .map(|(_, b)| b.to_vec())
+                        .unwrap_or_else(|| title_case_header_name(name.as_str()));
+                    dst(&cased.as_slice(), &value);
+                    prev_cased = Some(cased);
+                }
+                (None, Some(cased)) => {
+                    dst(&cased.as_slice(), &value);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 fn format_status_line(version: wreq::Version, status: wreq::StatusCode) -> String {
     let code = status.as_u16();
     let reason = status.canonical_reason().unwrap_or("");
@@ -428,7 +1027,7 @@ fn banner(args: &Args, emulation: &wreq::Emulation) {
         }
     };
     println!(
-        "wreq {} — stealth HTTP client (browser TLS & HTTP/2 impersonation)",
+        "wreq {} — stealth HTTP client (browser TLS, HTTP/2 & HTTP/3 impersonation)",
         env!("CARGO_PKG_VERSION")
     );
     println!();
@@ -436,12 +1035,14 @@ fn banner(args: &Args, emulation: &wreq::Emulation) {
     println!("  Default behavior   : Acts identically to real Chrome 157 on this OS.");
     println!("                       Sends full Chrome headers & header order (User-Agent,");
     println!("                       Sec-CH-UA*, Sec-Fetch-*, Accept* with image/jxl, etc.),");
-    println!("                       Chrome TLS ClientHello (with Chromium Trust Anchor IDs),");
-    println!("                       and HTTP/2 frames. Follows redirects and persists cookies.");
+    println!("                       context-aware navigation vs CORS/fetch headers, HTTP/1.1");
+    println!("                       Title-Case preservation, Chrome TLS ClientHello (with");
+    println!("                       Chromium Trust Anchor IDs), HTTP/2 frames, and HTTP/3");
+    println!("                       over QUIC (--http3). Follows redirects & persists cookies.");
     println!("  Overrides          : Do not pass -e on Windows — Chrome 157 is already active.");
-    println!("                       Flags like -A, -H, --http1.1, --tlsv1.2, --raw, -nf, --doh");
-    println!("                       override the corresponding Chrome default only when");
-    println!("                       passed explicitly.");
+    println!("                       Flags like -A, -H, --http1.1, --http3, --mode, --tlsv1.2,");
+    println!("                       --raw, -nf, --doh override the corresponding Chrome default");
+    println!("                       only when passed explicitly.");
     println!();
     println!("  Usage: wreq [OPTIONS] <URL>      Help: wreq --help");
 }
@@ -740,6 +1341,922 @@ fn fail(what: &str, e: &(dyn std::error::Error + 'static)) -> Box<dyn std::error
     format!("{what}: {}", err_chain(e)).into()
 }
 
+#[derive(Clone)]
+struct TokioH3Executor;
+
+impl<F> netty::rt::Executor<F> for TokioH3Executor
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    fn execute(&self, future: F) {
+        tokio::spawn(future);
+    }
+}
+
+struct QuicDatagramSender(quic::Connection);
+struct QuicDatagramReceiver(
+    std::pin::Pin<
+        Box<dyn futures_util::Stream<Item = Result<Bytes, quic::ConnectionError>> + Send>,
+    >,
+);
+
+struct QuicCompatWithDatagrams {
+    compat: netty::rt::quic::Compat<http3_quic::Connection>,
+    raw: quic::Connection,
+    datagrams_taken: bool,
+}
+
+impl QuicCompatWithDatagrams {
+    fn new(raw: quic::Connection) -> Self {
+        Self {
+            compat: netty::rt::quic::Compat::new(http3_quic::Connection::new(raw.clone())),
+            raw,
+            datagrams_taken: false,
+        }
+    }
+}
+
+impl<B: bytes::Buf> netty::rt::quic::OpenStreams<B> for QuicCompatWithDatagrams {
+    type SendStream =
+        <netty::rt::quic::Compat<http3_quic::Connection> as netty::rt::quic::OpenStreams<B>>::SendStream;
+    type BidiStream =
+        <netty::rt::quic::Compat<http3_quic::Connection> as netty::rt::quic::OpenStreams<B>>::BidiStream;
+
+    fn poll_open_bidi(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<Self::BidiStream, netty::rt::quic::StreamError>> {
+        self.compat.poll_open_bidi(cx)
+    }
+
+    fn poll_open_send(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<Self::SendStream, netty::rt::quic::StreamError>> {
+        self.compat.poll_open_send(cx)
+    }
+
+    fn close(&mut self, code: u64, reason: &[u8]) {
+        self.compat.close(code, reason);
+    }
+}
+
+impl<B: bytes::Buf> netty::rt::quic::Connection<B> for QuicCompatWithDatagrams {
+    type RecvStream =
+        <netty::rt::quic::Compat<http3_quic::Connection> as netty::rt::quic::Connection<B>>::RecvStream;
+    type OpenStreams =
+        <netty::rt::quic::Compat<http3_quic::Connection> as netty::rt::quic::Connection<B>>::OpenStreams;
+
+    fn poll_accept_recv(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<Option<Self::RecvStream>, netty::rt::quic::ConnectionError>> {
+        self.compat.poll_accept_recv(cx)
+    }
+
+    fn poll_accept_bidi(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<Option<Self::BidiStream>, netty::rt::quic::ConnectionError>> {
+        self.compat.poll_accept_bidi(cx)
+    }
+
+    fn opener(&self) -> Self::OpenStreams {
+        self.compat.opener()
+    }
+}
+
+fn map_quic_conn_err(error: quic::ConnectionError) -> netty::rt::quic::ConnectionError {
+    match error {
+        quic::ConnectionError::ApplicationClosed(close) => {
+            netty::rt::quic::ConnectionError::ApplicationClose {
+                error_code: close.error_code.into_inner(),
+            }
+        }
+        quic::ConnectionError::TimedOut => netty::rt::quic::ConnectionError::Timeout,
+        other => netty::rt::quic::ConnectionError::Undefined(Arc::new(other)),
+    }
+}
+
+impl netty::rt::quic::SendDatagram for QuicDatagramSender {
+    fn max_datagram_size(&self) -> Option<usize> {
+        self.0.max_datagram_size()
+    }
+
+    fn poll_send(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+        data: &Bytes,
+    ) -> std::task::Poll<Result<(), netty::rt::quic::DatagramError>> {
+        std::task::Poll::Ready(self.0.send_datagram(data.clone()).map_err(|err| match err {
+            quic::SendDatagramError::UnsupportedByPeer | quic::SendDatagramError::Disabled => {
+                netty::rt::quic::DatagramError::Unavailable
+            }
+            quic::SendDatagramError::TooLarge => netty::rt::quic::DatagramError::TooLarge,
+            quic::SendDatagramError::ConnectionLost(e) => {
+                netty::rt::quic::DatagramError::Connection(map_quic_conn_err(e))
+            }
+        }))
+    }
+}
+
+impl netty::rt::quic::RecvDatagram for QuicDatagramReceiver {
+    fn poll_recv(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<Option<Bytes>, netty::rt::quic::ConnectionError>> {
+        use futures_util::Stream;
+        match self.0.as_mut().poll_next(cx) {
+            std::task::Poll::Ready(res) => {
+                std::task::Poll::Ready(res.transpose().map_err(map_quic_conn_err))
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+impl netty::rt::quic::DatagramConnection for QuicCompatWithDatagrams {
+    type Sender = QuicDatagramSender;
+    type Receiver = QuicDatagramReceiver;
+
+    fn take_datagrams(&mut self) -> Option<(Self::Sender, Self::Receiver)> {
+        if self.datagrams_taken {
+            return None;
+        }
+        self.datagrams_taken = true;
+        let conn = self.raw.clone();
+        let stream = Box::pin(futures_util::stream::unfold(conn, |c| async move {
+            let item = c.read_datagram().await;
+            Some((item, c))
+        }));
+        Some((QuicDatagramSender(self.raw.clone()), QuicDatagramReceiver(stream)))
+    }
+}
+
+struct QuicBrotliCompressor;
+
+impl btls::ssl::CertificateCompressor for QuicBrotliCompressor {
+    const ALGORITHM: btls::ssl::CertificateCompressionAlgorithm =
+        btls::ssl::CertificateCompressionAlgorithm::BROTLI;
+    const CAN_COMPRESS: bool = true;
+    const CAN_DECOMPRESS: bool = true;
+
+    fn compress<W: std::io::Write>(&self, input: &[u8], output: &mut W) -> std::io::Result<()> {
+        let mut writer = brotli::CompressorWriter::new(output, input.len(), 11, 32);
+        writer.write_all(input)?;
+        writer.flush()
+    }
+
+    fn decompress<W: std::io::Write>(&self, input: &[u8], output: &mut W) -> std::io::Result<()> {
+        let mut reader = brotli::Decompressor::new(input, 4096);
+        std::io::copy(&mut reader, output)?;
+        Ok(())
+    }
+}
+
+fn decompress_http3_body(
+    bytes: Bytes,
+    headers: &HeaderMap,
+    args: &Args,
+) -> Result<Bytes, Box<dyn std::error::Error>> {
+    if args.raw {
+        return Ok(bytes);
+    }
+    let Some(enc) = headers
+        .get(http::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Ok(bytes);
+    };
+    let enc = enc.trim().to_ascii_lowercase();
+    use std::io::Read;
+    match enc.as_str() {
+        "gzip" | "x-gzip" if !args.no_gzip => {
+            let mut dec = flate2::read::GzDecoder::new(bytes.as_ref());
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out)?;
+            Ok(Bytes::from(out))
+        }
+        "deflate" if !args.no_deflate => {
+            let mut dec = flate2::read::ZlibDecoder::new(bytes.as_ref());
+            let mut out = Vec::new();
+            if dec.read_to_end(&mut out).is_err() {
+                out.clear();
+                let mut raw_dec = flate2::read::DeflateDecoder::new(bytes.as_ref());
+                raw_dec.read_to_end(&mut out)?;
+            }
+            Ok(Bytes::from(out))
+        }
+        "br" if !args.no_brotli => {
+            let mut dec = brotli::Decompressor::new(bytes.as_ref(), 4096);
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out)?;
+            Ok(Bytes::from(out))
+        }
+        "zstd" if !args.no_zstd => {
+            let mut dec = zstd::stream::read::Decoder::new(bytes.as_ref())?;
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out)?;
+            Ok(Bytes::from(out))
+        }
+        _ => Ok(bytes),
+    }
+}
+
+async fn resolve_http3_target_addrs(
+    host: &str,
+    port: u16,
+    resolve_map: &[(String, Vec<SocketAddr>)],
+    doh: Option<&DohResolver>,
+) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error>> {
+    if let Some((_, pinned)) = resolve_map
+        .iter()
+        .find(|(h, _)| h.eq_ignore_ascii_case(host))
+    {
+        let addrs: Vec<SocketAddr> = pinned
+            .iter()
+            .map(|sa| SocketAddr::new(sa.ip(), port))
+            .collect();
+        if !addrs.is_empty() {
+            return Ok(addrs);
+        }
+    }
+
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    if let Some(resolver) = doh {
+        use wreq::dns::Resolve;
+        let name = wreq::dns::Name::from(trimmed);
+        let resolved = resolver
+            .resolve(name)
+            .await
+            .map_err(|e| format!("DoH lookup failed for '{host}': {e}"))?;
+        let addrs: Vec<SocketAddr> = resolved
+            .map(|sa| SocketAddr::new(sa.ip(), port))
+            .collect();
+        if !addrs.is_empty() {
+            return Ok(addrs);
+        }
+    }
+
+    let addrs: Vec<SocketAddr> = (trimmed, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed for '{host}:{port}': {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("no addresses resolved for '{host}:{port}'").into());
+    }
+    Ok(addrs)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_http3_request(
+    args: &Args,
+    initial_url: &str,
+    method_str: &str,
+    emulation: &wreq::Emulation,
+    family: BrowserFamily,
+    initial_context: RequestContext,
+    preserver: StealthHeaderPreserver,
+    jar: Option<&Arc<Jar>>,
+    resolve_map: &[(String, Vec<SocketAddr>)],
+    doh_resolver: Option<&DohResolver>,
+) -> Result<(wreq::Version, wreq::StatusCode, HeaderMap, Bytes), Box<dyn std::error::Error>> {
+    use netty::http3::{
+        Http3Options, PseudoId as H3PseudoId, PseudoOrder as H3PseudoOrder,
+        SettingId as H3SettingId, SettingsOrder as H3SettingsOrder,
+    };
+    use quic::{
+        ClientConfig as QuicClientConfigOuter, Endpoint as QuicEndpoint,
+        EndpointConfig as QuicEndpointConfig, IdleTimeout as QuicIdleTimeout,
+        TransportConfig as QuicTransportConfig, VarInt as QuicVarInt,
+    };
+    use quic_proto::{
+        RandomConnectionIdGenerator, TransportParameterConfig, TransportParameterId,
+        TransportParameterKind, VersionEntry, VersionInformation,
+    };
+
+    if args.proxy.is_some() {
+        return Err(
+            "--http3 does not support --proxy yet (use direct connection or omit --http3)".into(),
+        );
+    }
+
+    // Build initial body and Content-Type
+    let mut current_body_bytes = Bytes::new();
+    let mut current_content_type: Option<HeaderValue> = None;
+
+    if !args.form.is_empty() {
+        let multipart = build_multipart_form(&args.form)?;
+        let ct = format!("multipart/form-data; boundary={}", multipart.boundary());
+        current_content_type = Some(HeaderValue::from_str(&ct)?);
+        let req_tmp = Client::new()
+            .post("https://example.com/")
+            .multipart(multipart)
+            .build()?;
+        let (_, body) = http::Request::<wreq::Body>::from(req_tmp).into_parts();
+        current_body_bytes = body.collect().await?.to_bytes();
+    } else if let Some(ref json_spec) = args.json {
+        let raw_json = if let Some(file_path) = json_spec.strip_prefix('@') {
+            fs::read_to_string(file_path)
+                .map_err(|e| format!("cannot read --json file '{file_path}': {e}"))?
+        } else {
+            json_spec.clone()
+        };
+        current_content_type = Some(HeaderValue::from_static("application/json"));
+        current_body_bytes = Bytes::from(raw_json);
+    } else if !args.data_urlencode.is_empty() {
+        let pairs = parse_urlencoded_items(&args.data_urlencode)?;
+        let req_tmp = Client::new()
+            .post("https://example.com/")
+            .form(&pairs)
+            .build()?;
+        current_content_type = Some(HeaderValue::from_static(
+            "application/x-www-form-urlencoded",
+        ));
+        let (_, body) = http::Request::<wreq::Body>::from(req_tmp).into_parts();
+        current_body_bytes = body.collect().await?.to_bytes();
+    } else if let Some(ref body) = args.data {
+        current_body_bytes = Bytes::from(body.clone());
+    }
+
+    // Build BoringSSL SslContextBuilder matching Chrome 157 QUIC TLS 1.3 ClientHello
+    let mut ssl_builder = btls::ssl::SslContextBuilder::new(btls::ssl::SslMethod::tls())
+        .map_err(|e| fail("QUIC TLS init failed", &e))?;
+
+    ssl_builder
+        .set_min_proto_version(Some(btls::ssl::SslVersion::TLS1_3))
+        .map_err(|e| fail("QUIC TLS min version failed", &e))?;
+    ssl_builder
+        .set_max_proto_version(Some(btls::ssl::SslVersion::TLS1_3))
+        .map_err(|e| fail("QUIC TLS max version failed", &e))?;
+
+    // Chrome QUIC ClientHello: TLS GREASE disabled (GREASE lives in QUIC TPs & H3 SETTINGS),
+    // TLS extensions permuted, AES-128-GCM first, X25519MLKEM768 + X25519 key shares, Brotli cert compression.
+    ssl_builder.set_grease_enabled(false);
+    ssl_builder.set_permute_extensions(true);
+    ssl_builder
+        .set_tls13_ciphers(&[
+            btls::ssl::Tls13Cipher::AES_128_GCM_SHA256,
+            btls::ssl::Tls13Cipher::AES_256_GCM_SHA384,
+            btls::ssl::Tls13Cipher::CHACHA20_POLY1305_SHA256,
+        ])
+        .map_err(|e| fail("QUIC TLS 1.3 ciphers failed", &e))?;
+    ssl_builder.set_ech_grease_callback(|_, info| {
+        info.boringssl_parameters(btls::ssl::EchGreaseAead::AES_128_GCM)
+    });
+    ssl_builder
+        .set_curves_list("X25519MLKEM768:X25519:P-256:P-384")
+        .map_err(|e| fail("QUIC curves_list failed", &e))?;
+    ssl_builder
+        .set_sigalgs_list(concat!(
+            "ecdsa_secp256r1_sha256:",
+            "rsa_pss_rsae_sha256:",
+            "rsa_pkcs1_sha256:",
+            "ecdsa_secp384r1_sha384:",
+            "rsa_pss_rsae_sha384:",
+            "rsa_pkcs1_sha384:",
+            "rsa_pss_rsae_sha512:",
+            "rsa_pkcs1_sha512:",
+            "rsa_pkcs1_sha1"
+        ))
+        .map_err(|e| fail("QUIC sigalgs_list failed", &e))?;
+    ssl_builder
+        .add_certificate_compression_algorithm(QuicBrotliCompressor)
+        .map_err(|e| fail("QUIC cert compression failed", &e))?;
+    ssl_builder
+        .set_alpn_protos(b"\x02h3")
+        .map_err(|e| fail("QUIC ALPN failed", &e))?;
+
+    if let Some(ref cert_path) = args.cert {
+        let cert_bytes = fs::read(cert_path)
+            .map_err(|e| format!("cannot read --cert '{cert_path}': {e}"))?;
+        if let Some(ref key_path) = args.key {
+            let key_bytes = fs::read(key_path)
+                .map_err(|e| format!("cannot read --key '{key_path}': {e}"))?;
+            let certs = btls::x509::X509::stack_from_pem(&cert_bytes)
+                .map_err(|e| fail("invalid PEM --cert", &e))?;
+            let pkey = btls::pkey::PKey::private_key_from_pem(&key_bytes)
+                .map_err(|e| fail("invalid PEM --key", &e))?;
+            if let Some((leaf, chain)) = certs.split_first() {
+                ssl_builder.set_certificate(leaf)?;
+                ssl_builder.set_private_key(&pkey)?;
+                for extra in chain {
+                    ssl_builder.add_extra_chain_cert(extra.clone())?;
+                }
+            }
+        } else {
+            let pass = args.cert_pass.as_deref().unwrap_or("");
+            let pkcs12 = btls::pkcs12::Pkcs12::from_der(&cert_bytes)
+                .map_err(|e| fail("invalid PKCS#12 --cert", &e))?;
+            let parsed = pkcs12
+                .parse(pass)
+                .map_err(|e| fail("PKCS#12 decrypt failed", &e))?;
+            ssl_builder.set_certificate(&parsed.cert)?;
+            ssl_builder.set_private_key(&parsed.pkey)?;
+            if let Some(chain) = parsed.chain {
+                for extra in chain.into_iter().rev() {
+                    ssl_builder.add_extra_chain_cert(extra)?;
+                }
+            }
+        }
+    }
+
+    // Certificate verification setup
+    if args.insecure {
+        ssl_builder.set_custom_verify_callback(btls::ssl::SslVerifyMode::NONE, |_| Ok(()));
+    } else {
+        let mut x509_store = btls::x509::store::X509StoreBuilder::new()
+            .map_err(|e| fail("X509StoreBuilder failed", &e))?;
+        if let Some(ref ca_path) = args.cacert {
+            let pem = fs::read(ca_path)
+                .map_err(|e| format!("cannot read --cacert '{ca_path}': {e}"))?;
+            for cert in btls::x509::X509::stack_from_pem(&pem)
+                .map_err(|e| fail("invalid --cacert PEM", &e))?
+            {
+                let _ = x509_store.add_cert(cert);
+            }
+        } else {
+            for der in chromium_roots::TLS_SERVER_ROOT_CERTS {
+                if let Ok(cert) = btls::x509::X509::from_der(der) {
+                    let _ = x509_store.add_cert(cert);
+                }
+            }
+        }
+        if let Some(ref vhost) = args.verify_host {
+            let param = x509_store.verify_param_mut();
+            param.set_hostflags(btls::x509::verify::X509CheckFlags::NEVER_CHECK_SUBJECT);
+            if let Ok(ip) = vhost.parse::<IpAddr>() {
+                param
+                    .set_ip(ip)
+                    .map_err(|e| fail("invalid --verify-host IP", &e))?;
+            } else {
+                param
+                    .set_host(vhost)
+                    .map_err(|e| fail("invalid --verify-host domain", &e))?;
+            }
+        }
+        ssl_builder.set_verify_cert_store(x509_store.build())?;
+        ssl_builder.set_verify(btls::ssl::SslVerifyMode::PEER);
+    }
+
+    if let Some(ref keylog_path) = args.keylog {
+        let path = keylog_path.clone();
+        ssl_builder.set_keylog_callback(move |_, line| {
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+                let _ = writeln!(f, "{line}");
+            }
+        });
+    } else if let Some(env_path) = std::env::var_os("SSLKEYLOGFILE").filter(|v| !v.is_empty()) {
+        ssl_builder.set_keylog_callback(move |_, line| {
+            if let Ok(mut f) = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&env_path)
+            {
+                let _ = writeln!(f, "{line}");
+            }
+        });
+    }
+
+    let insecure = args.insecure;
+    let verify_hostname = !args.insecure && !args.no_verify_hostname && args.verify_host.is_none();
+    let use_sni = !args.no_sni;
+
+    let mut quic_tls = quic::crypto::btls::QuicClientConfig::try_from(ssl_builder)
+        .map_err(|e| fail("QuicClientConfig build failed", &e))?;
+    quic_tls.set_server_name_indication(use_sni);
+    quic_tls.set_verify_hostname(verify_hostname);
+    quic_tls.set_ssl_callback(move |ssl, _server_name| {
+        if insecure {
+            ssl.set_verify(btls::ssl::SslVerifyMode::NONE);
+        }
+        ssl.set_enable_ech_grease(true);
+        ssl.set_client_key_shares(&[
+            btls::ssl::KeyShare::X25519_MLKEM768,
+            btls::ssl::KeyShare::X25519,
+        ])?;
+        ssl.add_application_settings(b"h3", None)?;
+        ssl.set_alps_use_new_codepoint(true);
+        Ok(())
+    });
+
+    // Chrome QUIC transport parameters (matching quic.browserleaks.com Chrome fingerprint)
+    let tp_config = TransportParameterConfig::new(
+        vec![
+            TransportParameterKind::Known(TransportParameterId::MaxIdleTimeout),
+            TransportParameterKind::Known(TransportParameterId::MaxUdpPayloadSize),
+            TransportParameterKind::Known(TransportParameterId::InitialMaxData),
+            TransportParameterKind::Known(TransportParameterId::InitialMaxStreamDataBidiLocal),
+            TransportParameterKind::Known(TransportParameterId::InitialMaxStreamDataBidiRemote),
+            TransportParameterKind::Known(TransportParameterId::InitialMaxStreamDataUni),
+            TransportParameterKind::Known(TransportParameterId::InitialMaxStreamsBidi),
+            TransportParameterKind::Known(TransportParameterId::InitialMaxStreamsUni),
+            TransportParameterKind::Known(TransportParameterId::InitialSourceConnectionId),
+            TransportParameterKind::VersionInformation(VersionInformation {
+                chosen_version: 1,
+                available: vec![VersionEntry::Grease, VersionEntry::Real(1)],
+            }),
+            TransportParameterKind::Known(TransportParameterId::MaxDatagramFrameSize),
+            // Chrome-specific google_connection_options (0x3128 = 12584) -> "ORIG"
+            TransportParameterKind::Custom {
+                id: 12584,
+                value: vec![0x4f, 0x52, 0x49, 0x47],
+            },
+            TransportParameterKind::Grease,
+        ],
+        true, // Fisher-Yates per-connection shuffle like Chrome
+    );
+
+    let mut transport = QuicTransportConfig::default();
+    transport.max_idle_timeout(Some(QuicIdleTimeout::from(QuicVarInt::from_u32(30_000))));
+    transport.receive_window(QuicVarInt::from_u32(15_728_640));
+    transport.stream_receive_window(QuicVarInt::from_u32(6_291_456));
+    transport.max_concurrent_bidi_streams(QuicVarInt::from_u32(100));
+    transport.max_concurrent_uni_streams(QuicVarInt::from_u32(103));
+    transport.datagram_receive_buffer_size(Some(65_536));
+    transport.initial_mtu(1250);
+    transport.min_mtu(1250);
+    transport.transport_parameter_config(tp_config);
+
+    let mut client_cfg = QuicClientConfigOuter::new(Arc::new(quic_tls));
+    client_cfg.transport_config(Arc::new(transport));
+    // Chrome uses 8-byte initial destination CIDs
+    client_cfg.initial_dst_cid_provider(Arc::new(|| {
+        use quic::ConnectionIdGenerator;
+        RandomConnectionIdGenerator::new(8).generate_cid()
+    }));
+
+    // Chrome HTTP/3 options:
+    // SETTINGS: 1:65536;6:262144;7:100;51:1;GREASE | GREASE | PRIORITY_UPDATE (984832) | m,a,s,p
+    let h3_options = Http3Options::builder()
+        .qpack_max_table_capacity(Some(65_536))
+        .max_field_section_size(262_144)
+        .qpack_blocked_streams(Some(100))
+        .send_grease(true)
+        .send_priority_update(true)
+        .settings_order(
+            H3SettingsOrder::builder()
+                .extend([
+                    H3SettingId::QPACK_MAX_TABLE_CAPACITY,
+                    H3SettingId::MAX_HEADER_LIST_SIZE,
+                    H3SettingId::QPACK_MAX_BLOCKED_STREAMS,
+                    H3SettingId::H3_DATAGRAM,
+                ])
+                .build(),
+        )
+        .headers_pseudo_order(
+            H3PseudoOrder::builder()
+                .extend([
+                    H3PseudoId::Method,
+                    H3PseudoId::Authority,
+                    H3PseudoId::Scheme,
+                    H3PseudoId::Path,
+                ])
+                .build(),
+        )
+        .build();
+
+    let max_redirs = if args.nofollow && !args.location {
+        0
+    } else {
+        args.max_redirs.unwrap_or(10)
+    };
+    let connect_timeout = match args.connect_timeout {
+        Some(s) => Some(parse_duration_secs("--connect-timeout", s)?),
+        None => Some(Duration::from_secs(15)),
+    };
+    let total_timeout = match args.max_time {
+        Some(s) => Some(parse_duration_secs("--max-time", s)?),
+        None => None,
+    };
+
+    let mut current_uri: http::Uri = initial_url
+        .parse()
+        .map_err(|e| format!("invalid URL '{initial_url}': {e}"))?;
+    let mut current_method: http::Method = method_str
+        .to_uppercase()
+        .parse()
+        .unwrap_or(http::Method::GET);
+    let mut current_context = initial_context;
+    let mut current_referer: Option<String> = args.referer.clone();
+
+    let run_h3 = async {
+        for hop in 0..=max_redirs {
+            if current_uri.scheme_str() != Some("https") {
+                return Err::<_, Box<dyn std::error::Error>>(
+                    format!("HTTP/3 requires an https:// URL, got '{current_uri}'").into(),
+                );
+            }
+            let host = current_uri
+                .host()
+                .ok_or_else(|| format!("URL '{current_uri}' has no host"))?
+                .to_string();
+            let port = current_uri.port_u16().unwrap_or(443);
+
+            let target_addrs =
+                resolve_http3_target_addrs(&host, port, resolve_map, doh_resolver).await?;
+            let remote_addr = target_addrs[0];
+
+            let bind_addr: SocketAddr = match (args.local_address, remote_addr) {
+                (Some(ip), _) => SocketAddr::new(ip, 0),
+                (None, SocketAddr::V4(_)) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                (None, SocketAddr::V6(_)) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            };
+            let udp_socket = UdpSocket::bind(bind_addr)
+                .map_err(|e| format!("failed to bind UDP socket on {bind_addr}: {e}"))?;
+
+            // Chrome uses 0-length source Connection IDs
+            let mut ep_config = QuicEndpointConfig::default();
+            ep_config.cid_generator(Arc::new(|| {
+                Box::new(RandomConnectionIdGenerator::new(0)) as Box<dyn quic::ConnectionIdGenerator>
+            }));
+
+            let endpoint = QuicEndpoint::new(
+                ep_config,
+                None,
+                udp_socket,
+                Arc::new(quic::TokioRuntime),
+            )
+            .map_err(|e| fail("QUIC endpoint init failed", &e))?;
+
+            let sni_host = host.trim_start_matches('[').trim_end_matches(']');
+            let connecting = endpoint
+                .connect_with(client_cfg.clone(), remote_addr, sni_host)
+                .map_err(|e| fail("QUIC connect init failed", &e))?;
+
+            let handshake_fut = async {
+                let quic_conn = connecting
+                    .await
+                    .map_err(|e| fail("QUIC handshake failed", &e))?;
+                let transport = QuicCompatWithDatagrams::new(quic_conn);
+                let (mut sender, h3_conn) = netty::conn::http3::Builder::new(TokioH3Executor)
+                    .options(h3_options.clone())
+                    .handshake_with_datagrams::<_, Full<Bytes>>(transport)
+                    .await
+                    .map_err(|e| fail("HTTP/3 handshake failed", &e))?;
+                tokio::spawn(async move {
+                    let _ep = endpoint;
+                    let _ = h3_conn.await;
+                });
+                sender
+                    .ready()
+                    .await
+                    .map_err(|e| fail("HTTP/3 connection not ready", &e))?;
+                Ok::<_, Box<dyn std::error::Error>>(sender)
+            };
+
+            let mut sender = if let Some(ct) = connect_timeout {
+                tokio::time::timeout(ct, handshake_fut)
+                    .await
+                    .map_err(|_| -> Box<dyn std::error::Error> {
+                        "HTTP/3 connect timed out".into()
+                    })??
+            } else {
+                handshake_fut.await?
+            };
+
+            // Build request headers from profile + context + user overrides
+            let mut headers = emulation.headers.clone();
+            let cli_origin = args.headers.iter().find_map(|h| {
+                h.split_once(':').and_then(|(k, v)| {
+                    if k.trim().eq_ignore_ascii_case("origin") {
+                        Some(v.trim())
+                    } else {
+                        None
+                    }
+                })
+            });
+            let origin_or_referer = cli_origin.or(current_referer.as_deref());
+            let current_url_str = current_uri.to_string();
+            apply_context_to_default_headers(
+                &mut headers,
+                family,
+                current_context,
+                &current_url_str,
+                origin_or_referer,
+            );
+
+            if let Some(ref ua) = args.user_agent {
+                headers.insert(http::header::USER_AGENT, HeaderValue::from_str(ua)?);
+            }
+            if args.raw {
+                headers.remove(http::header::ACCEPT_ENCODING);
+            }
+            if let Some(ref referer) = current_referer {
+                headers.insert(http::header::REFERER, HeaderValue::from_str(referer)?);
+            }
+            if let Some(ref ct) = current_content_type {
+                headers.insert(http::header::CONTENT_TYPE, ct.clone());
+            }
+            if !current_body_bytes.is_empty()
+                || matches!(
+                    current_method,
+                    http::Method::POST | http::Method::PUT | http::Method::PATCH
+                )
+            {
+                headers.insert(
+                    http::header::CONTENT_LENGTH,
+                    HeaderValue::from(current_body_bytes.len()),
+                );
+            }
+
+            if hop == 0 {
+                for h in &args.headers {
+                    if let Some((k, v)) = h.split_once(':') {
+                        let hn = HeaderName::from_bytes(k.trim().as_bytes())?;
+                        let hv = HeaderValue::from_str(v.trim())?;
+                        headers.insert(hn, hv);
+                    }
+                }
+            } else {
+                for h in &args.headers {
+                    if let Some((k, v)) = h.split_once(':') {
+                        let hn = HeaderName::from_bytes(k.trim().as_bytes())?;
+                        if matches!(
+                            hn,
+                            http::header::AUTHORIZATION
+                                | http::header::COOKIE
+                                | http::header::PROXY_AUTHORIZATION
+                                | http::header::CONTENT_TYPE
+                                | http::header::CONTENT_LENGTH
+                        ) {
+                            continue;
+                        }
+                        let hv = HeaderValue::from_str(v.trim())?;
+                        headers.insert(hn, hv);
+                    }
+                }
+            }
+
+            if !headers.contains_key(http::header::COOKIE) {
+                if let Some(jar) = jar {
+                    match jar.cookies(&current_uri, http::Version::HTTP_3) {
+                        Cookies::Compressed(v) => {
+                            headers.insert(http::header::COOKIE, v);
+                        }
+                        Cookies::Uncompressed(vs) => {
+                            for v in vs {
+                                headers.append(http::header::COOKIE, v);
+                            }
+                        }
+                        Cookies::Empty => {}
+                    }
+                }
+                if !headers.contains_key(http::header::COOKIE) && !args.cookies.is_empty() {
+                    headers.insert(
+                        http::header::COOKIE,
+                        HeaderValue::from_str(&args.cookies.join("; "))?,
+                    );
+                }
+            }
+
+            let mut http_req = http::Request::builder()
+                .method(current_method.clone())
+                .uri(current_uri.clone())
+                .version(http::Version::HTTP_3)
+                .body(Full::new(current_body_bytes.clone()))?;
+            *http_req.headers_mut() = headers;
+            netty::ext::on_preserve_header(&mut http_req, preserver.clone());
+
+            let resp = sender
+                .try_send_request(http_req)
+                .await
+                .map_err(|e| fail("HTTP/3 request failed", &e.into_error()))?;
+
+            if let Some(jar) = jar {
+                let mut iter = resp.headers().get_all(http::header::SET_COOKIE).iter();
+                jar.set_cookies(&mut iter, &current_uri);
+            }
+
+            let status = resp.status();
+            let resp_headers = resp.headers().clone();
+
+            let is_redirect = matches!(
+                status,
+                http::StatusCode::MOVED_PERMANENTLY
+                    | http::StatusCode::FOUND
+                    | http::StatusCode::SEE_OTHER
+                    | http::StatusCode::TEMPORARY_REDIRECT
+                    | http::StatusCode::PERMANENT_REDIRECT
+            );
+
+            if is_redirect && hop < max_redirs {
+                if let Some(loc) = resp_headers
+                    .get(http::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    let base_str = current_uri.to_string();
+                    let next_uri: http::Uri = if loc.starts_with("https://")
+                        || loc.starts_with("http://")
+                    {
+                        loc.parse()?
+                    } else if loc.starts_with('/') {
+                        let scheme = current_uri.scheme_str().unwrap_or("https");
+                        let authority = current_uri
+                            .authority()
+                            .map(|a| a.as_str())
+                            .unwrap_or(&host);
+                        format!("{scheme}://{authority}{loc}").parse()?
+                    } else {
+                        let base_dir = base_str.rsplit_once('/').map(|(d, _)| d).unwrap_or(&base_str);
+                        format!("{base_dir}/{loc}").parse()?
+                    };
+
+                    if matches!(
+                        status,
+                        http::StatusCode::MOVED_PERMANENTLY
+                            | http::StatusCode::FOUND
+                            | http::StatusCode::SEE_OTHER
+                    ) && current_method != http::Method::HEAD
+                    {
+                        current_method = http::Method::GET;
+                        current_body_bytes = Bytes::new();
+                        current_content_type = None;
+                        if args.mode.is_none() {
+                            current_context = RequestContext::Navigate;
+                        }
+                    }
+
+                    if !args.no_referer {
+                        current_referer = Some(base_str);
+                    }
+                    current_uri = next_uri;
+                    continue;
+                }
+            }
+
+            let raw_bytes = if args.head_only {
+                Bytes::new()
+            } else {
+                resp.into_body()
+                    .collect()
+                    .await
+                    .map_err(|e| fail("HTTP/3 read body failed", &e))?
+                    .to_bytes()
+            };
+            let decoded = decompress_http3_body(raw_bytes, &resp_headers, args)?;
+            return Ok((http::Version::HTTP_3, status, resp_headers, decoded));
+        }
+
+        Err("too many redirects".into())
+    };
+
+    if let Some(tt) = total_timeout {
+        tokio::time::timeout(tt, run_h3)
+            .await
+            .map_err(|_| -> Box<dyn std::error::Error> { "request timed out".into() })?
+    } else {
+        run_h3.await
+    }
+}
+
+#[derive(Clone)]
+struct PreserveHeaderLayer {
+    preserver: StealthHeaderPreserver,
+}
+
+#[derive(Clone)]
+struct PreserveHeaderService<S> {
+    inner: S,
+    preserver: StealthHeaderPreserver,
+}
+
+impl<S> tower::Layer<S> for PreserveHeaderLayer {
+    type Service = PreserveHeaderService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        PreserveHeaderService {
+            inner,
+            preserver: self.preserver.clone(),
+        }
+    }
+}
+
+impl<S, ReqBody> tower::Service<http::Request<ReqBody>> for PreserveHeaderService<S>
+where
+    S: tower::Service<http::Request<ReqBody>>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut req: http::Request<ReqBody>) -> Self::Future {
+        netty::ext::on_preserve_header(&mut req, self.preserver.clone());
+        self.inner.call(req)
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut emulation = resolve_emulation(args.emulation.as_deref()).into_emulation();
@@ -749,14 +2266,63 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     };
 
-    // Default the scheme: https normally, http with -k (unless --https-only).
+    // Default the scheme: https normally, http with -k (unless --https-only or --http3).
     if !url.contains("://") {
-        url = if args.insecure && !args.https_only {
+        url = if args.insecure && !args.https_only && !args.http3_only {
             format!("http://{url}")
         } else {
             format!("https://{url}")
         };
     }
+
+    let version_flags =
+        usize::from(args.http1_only) + usize::from(args.http2_only) + usize::from(args.http3_only);
+    if version_flags > 1 {
+        return Err("cannot combine --http1.1, --http2, and --http3".into());
+    }
+
+    let has_body_payload = args.data.is_some()
+        || args.json.is_some()
+        || !args.form.is_empty()
+        || !args.data_urlencode.is_empty();
+    let method = args
+        .method
+        .as_deref()
+        .unwrap_or(if has_body_payload { "POST" } else { "GET" })
+        .to_string();
+
+    let family = detect_browser_family(&emulation);
+    let context = resolve_request_context(&args, &method, has_body_payload)?;
+    let cli_origin = args.headers.iter().find_map(|h| {
+        h.split_once(':').and_then(|(k, v)| {
+            if k.trim().eq_ignore_ascii_case("origin") {
+                Some(v.trim())
+            } else {
+                None
+            }
+        })
+    });
+    let origin_or_referer = cli_origin.or(args.referer.as_deref());
+    apply_context_to_default_headers(
+        &mut emulation.headers,
+        family,
+        context,
+        &url,
+        origin_or_referer,
+    );
+
+    // Adjust HTTP/2 initial HEADERS priority weight to match Chrome's Priority header (u=0 -> 255, u=1 -> 220).
+    if family == BrowserFamily::Chromium && context == RequestContext::Cors {
+        if let Some(ref mut h2_opts) = emulation.http2_options {
+            h2_opts.headers_priority = Some(wreq::http2::HeadersPriority::new(
+                wreq::http2::HeadersDependency::Root,
+                220,
+                true,
+            ));
+        }
+    }
+
+    let preserver = StealthHeaderPreserver::new(family, context, &args.headers);
 
     let min_tls = resolve_min_tls_version(&args)?;
     let max_tls = match &args.tls_max {
@@ -768,6 +2334,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     // Emulation's TlsOptions min/max takes priority over ClientBuilder::tls_min/max_version,
     // so update both when the user explicitly requests a TLS version boundary or server padding.
+    // Also strip ALPS ("h2") when --http1.1 is passed so the ClientHello does not advertise ALPS for h2
+    // alongside ALPN ["http/1.1"].
     if let Some(ref mut tls_opts) = emulation.tls_options {
         if let Some(v) = min_tls {
             tls_opts.min_tls_version = Some(v);
@@ -778,9 +2346,17 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(pad) = args.tls_server_padding {
             tls_opts.server_padding = Some(pad);
         }
+        if args.http1_only {
+            tls_opts.alps_protocols = None;
+        }
     }
 
-    let mut builder = Client::builder().emulation(emulation);
+    let emulation_for_h3 = emulation.clone();
+    let mut builder = Client::builder()
+        .emulation(emulation)
+        .layer(PreserveHeaderLayer {
+            preserver: preserver.clone(),
+        });
 
     if let Some(ref ua) = args.user_agent {
         builder = builder.user_agent(ua.as_str());
@@ -849,10 +2425,13 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         builder = builder.tls_identity(identity);
     }
 
-    if let Some(ref doh_spec) = args.doh {
+    let doh_resolver = if let Some(ref doh_spec) = args.doh {
         let resolver = build_doh_resolver(doh_spec, args.doh_strict)?;
-        builder = builder.dns_resolver(resolver);
-    }
+        builder = builder.dns_resolver(resolver.clone());
+        Some(resolver)
+    } else {
+        None
+    };
 
     // Group --resolve overrides by host so multiple flags or comma-separated IPs
     // all feed into resolve_to_addrs without overwriting earlier entries.
@@ -877,8 +2456,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    for (host, addrs) in resolve_map {
-        builder = builder.resolve_to_addrs(host, addrs);
+    for (host, addrs) in &resolve_map {
+        builder = builder.resolve_to_addrs(host.clone(), addrs.clone());
     }
 
     // Proxy & no_proxy handling
@@ -965,9 +2544,6 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // HTTP version & HTTPS-only enforcement
-    if args.http1_only && args.http2_only {
-        return Err("cannot combine --http1.1 and --http2".into());
-    }
     if args.http1_only {
         builder = builder.http1_only();
     } else if args.http2_only {
@@ -1049,66 +2625,96 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    let client = builder
-        .build()
-        .map_err(|e| fail("client build failed", &e))?;
+    let (version, status, headers, bytes) = if args.http3_only {
+        execute_http3_request(
+            &args,
+            &url,
+            &method,
+            &emulation_for_h3,
+            family,
+            context,
+            preserver,
+            jar.as_ref(),
+            &resolve_map,
+            doh_resolver.as_ref(),
+        )
+        .await?
+    } else {
+        let client = builder
+            .build()
+            .map_err(|e| fail("client build failed", &e))?;
 
-    let has_body_payload = args.data.is_some()
-        || args.json.is_some()
-        || !args.form.is_empty()
-        || !args.data_urlencode.is_empty();
-    let method = args
-        .method
-        .as_deref()
-        .unwrap_or(if has_body_payload { "POST" } else { "GET" });
-
-    let mut req = match method.to_uppercase().as_str() {
-        "POST" => client.post(&url),
-        "PUT" => client.put(&url),
-        "DELETE" => client.delete(&url),
-        "HEAD" => client.head(&url),
-        "PATCH" => client.patch(&url),
-        "OPTIONS" => client.options(&url),
-        _ => client.get(&url),
-    };
-
-    if let Some(ref referer) = args.referer {
-        req = req.header("Referer", referer.as_str());
-    }
-
-    for h in args.headers {
-        if let Some((k, v)) = h.split_once(':') {
-            req = req.header(k.trim(), v.trim());
-        }
-    }
-
-    // If cookie jar is disabled (or could not parse custom cookies), send Cookie header directly.
-    if !args.cookies.is_empty() && jar.as_ref().is_none_or(|j| j.is_empty()) {
-        req = req.header("Cookie", args.cookies.join("; "));
-    }
-
-    // Body handling: -F (multipart), --json (application/json), --data-urlencode (form), or -d (raw)
-    if !args.form.is_empty() {
-        let multipart = build_multipart_form(&args.form)?;
-        req = req.multipart(multipart);
-    } else if let Some(ref json_spec) = args.json {
-        let raw_json = if let Some(file_path) = json_spec.strip_prefix('@') {
-            fs::read_to_string(file_path)
-                .map_err(|e| format!("cannot read --json file '{file_path}': {e}"))?
-        } else {
-            json_spec.clone()
+        let mut req = match method.to_uppercase().as_str() {
+            "POST" => client.post(&url),
+            "PUT" => client.put(&url),
+            "DELETE" => client.delete(&url),
+            "HEAD" => client.head(&url),
+            "PATCH" => client.patch(&url),
+            "OPTIONS" => client.options(&url),
+            _ => client.get(&url),
         };
-        req = req
-            .header("Content-Type", "application/json")
-            .body(raw_json);
-    } else if !args.data_urlencode.is_empty() {
-        let pairs = parse_urlencoded_items(&args.data_urlencode)?;
-        req = req.form(&pairs);
-    } else if let Some(body) = args.data {
-        req = req.body(body);
-    }
 
-    let resp = req.send().await.map_err(|e| fail("request failed", &e))?;
+        if let Some(ref referer) = args.referer {
+            req = req.header("Referer", referer.as_str());
+        }
+
+        let user_set_content_type = args.headers.iter().any(|h| {
+            h.split_once(':')
+                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("content-type"))
+        });
+
+        for h in &args.headers {
+            if let Some((k, v)) = h.split_once(':') {
+                req = req.header(k.trim(), v.trim());
+            }
+        }
+
+        // If cookie jar is disabled (or could not parse custom cookies), send Cookie header directly.
+        if !args.cookies.is_empty() && jar.as_ref().is_none_or(|j| j.is_empty()) {
+            req = req.header("Cookie", args.cookies.join("; "));
+        }
+
+        // Body handling: -F (multipart), --json (application/json), --data-urlencode (form), or -d (raw)
+        if !args.form.is_empty() {
+            let multipart = build_multipart_form(&args.form)?;
+            req = req.multipart(multipart);
+        } else if let Some(ref json_spec) = args.json {
+            let raw_json = if let Some(file_path) = json_spec.strip_prefix('@') {
+                fs::read_to_string(file_path)
+                    .map_err(|e| format!("cannot read --json file '{file_path}': {e}"))?
+            } else {
+                json_spec.clone()
+            };
+            if !user_set_content_type {
+                req = req.header("Content-Type", "application/json");
+            }
+            req = req
+                .header(http::header::CONTENT_LENGTH, raw_json.len())
+                .body(raw_json);
+        } else if !args.data_urlencode.is_empty() {
+            let pairs = parse_urlencoded_items(&args.data_urlencode)?;
+            req = req.form(&pairs);
+        } else if let Some(ref body) = args.data {
+            req = req
+                .header(http::header::CONTENT_LENGTH, body.len())
+                .body(body.clone());
+        } else if matches!(method.to_uppercase().as_str(), "POST" | "PUT" | "PATCH") {
+            req = req.header(http::header::CONTENT_LENGTH, 0);
+        }
+
+        let resp = req.send().await.map_err(|e| fail("request failed", &e))?;
+        let status = resp.status();
+        let version = resp.version();
+        let headers = resp.headers().clone();
+        let bytes = if args.head_only {
+            Bytes::new()
+        } else {
+            resp.bytes()
+                .await
+                .map_err(|e| fail("read body failed", &e))?
+        };
+        (version, status, headers, bytes)
+    };
 
     if let (Some(ref jar_path), Some(ref jar)) = (&args.cookie_jar, &jar) {
         let mut out = String::new();
@@ -1123,10 +2729,6 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|e| format!("cannot write --cookie-jar '{jar_path}': {e}"))?;
     }
 
-    let status = resp.status();
-    let version = resp.version();
-    let headers = resp.headers().clone();
-
     if args.head_only || args.include_headers {
         let mut stderr = std::io::stderr().lock();
         let _ = writeln!(stderr, "{}", format_status_line(version, status));
@@ -1138,11 +2740,6 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
         let _ = writeln!(stderr);
     }
-
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| fail("read body failed", &e))?;
 
     if let Some(out_path) = args.output {
         let mut file =
@@ -1483,9 +3080,9 @@ mod tests {
         assert_eq!(wire_groups[0] & 0x0f0f, 0x0a0a);
         assert_eq!(&wire_groups[1..], &[0x11ec, 0x001d, 0x0017, 0x0018]);
 
-        // Verify signature_algorithms: mldsa44 (0x0904), mldsa65 (0x0905), mldsa87 (0x0906) + classic + trailing GREASE
-        assert_eq!(&wire_sigalgs[0..3], &[0x0904, 0x0905, 0x0906]);
-        assert_eq!(wire_sigalgs.last().unwrap() & 0x0f0f, 0x0a0a);
+        // Verify signature_algorithms: leading GREASE + mldsa44 (0x0904), mldsa65 (0x0905), mldsa87 (0x0906) + classic
+        assert_eq!(wire_sigalgs[0] & 0x0f0f, 0x0a0a);
+        assert_eq!(&wire_sigalgs[1..4], &[0x0904, 0x0905, 0x0906]);
 
         // Verify key Chrome 157 extensions are present:
         // 0 (SNI), 27 (compress_certificate), 17613 (ALPS new codepoint), 51764 (trust_anchors), 65037 (ECH GREASE), 4832 (server_padding)
@@ -1497,6 +3094,326 @@ mod tests {
         }
 
         assert_eq!(wire_trust_anchors.unwrap(), expected_trust_anchors);
+    }
+
+    #[tokio::test]
+    async fn test_wire_http1_clears_alps_and_matches_chrome_headers_casing_order() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Verify --http1.1 clears ALPS extension (17613) on TLS ClientHello
+        let mut tls_emu = resolve_emulation(None).into_emulation();
+        tls_emu.tls_options.as_mut().unwrap().alps_protocols = None;
+
+        let tls_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let tls_addr = tls_listener.local_addr().unwrap();
+        let tls_client = Client::builder()
+            .emulation(tls_emu)
+            .http1_only()
+            .no_proxy()
+            .resolve_to_addrs("example.com", [tls_addr])
+            .build()
+            .unwrap();
+        let tls_task = tokio::spawn(async move {
+            let _ = tls_client
+                .get(format!("https://example.com:{}/", tls_addr.port()))
+                .send()
+                .await;
+        });
+        let (mut tls_stream, _) =
+            tokio::time::timeout(Duration::from_secs(5), tls_listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        let mut buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 2048];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(5), tls_stream.read(&mut chunk))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.len() >= 9 {
+                let hs_len =
+                    ((buf[6] as usize) << 16) | ((buf[7] as usize) << 8) | (buf[8] as usize);
+                if buf.len() >= 9 + hs_len {
+                    break;
+                }
+            }
+        }
+        drop(tls_stream);
+        let _ = tls_task.await;
+
+        let hs_len = ((buf[6] as usize) << 16) | ((buf[7] as usize) << 8) | (buf[8] as usize);
+        let mut hello = &buf[9..9 + hs_len];
+        hello = &hello[34..];
+        let sid_len = hello[0] as usize;
+        hello = &hello[1 + sid_len..];
+        let cs_len = u16::from_be_bytes([hello[0], hello[1]]) as usize;
+        hello = &hello[2 + cs_len..];
+        let comp_len = hello[0] as usize;
+        hello = &hello[1 + comp_len..];
+        let ext_total_len = u16::from_be_bytes([hello[0], hello[1]]) as usize;
+        let mut exts = &hello[2..2 + ext_total_len];
+        let mut seen_exts = Vec::new();
+        while !exts.is_empty() {
+            let ext_type = u16::from_be_bytes([exts[0], exts[1]]);
+            let ext_len = u16::from_be_bytes([exts[2], exts[3]]) as usize;
+            exts = &exts[4 + ext_len..];
+            seen_exts.push(ext_type);
+        }
+        assert!(
+            !seen_exts.contains(&17613),
+            "HTTP/1.1 ClientHello must not send ALPS extension 17613"
+        );
+
+        // 2. Verify raw HTTP/1.1 wire headers match real Chrome navigation order & casing
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let emu = resolve_emulation(None).into_emulation();
+        let preserver = StealthHeaderPreserver::new(
+            BrowserFamily::Chromium,
+            RequestContext::Navigate,
+            &[],
+        );
+        let client = Client::builder()
+            .emulation(emu)
+            .layer(PreserveHeaderLayer { preserver })
+            .http1_only()
+            .no_proxy()
+            .build()
+            .unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            String::from_utf8(raw).unwrap()
+        });
+
+        let resp = client
+            .get(format!("http://127.0.0.1:{}/info", addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), wreq::StatusCode::OK);
+        let raw_req = server_task.await.unwrap();
+
+        let header_names: Vec<&str> = raw_req
+            .split("\r\n")
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+            .map(|line| line.split_once(':').unwrap().0)
+            .collect();
+
+        assert_eq!(
+            header_names,
+            vec![
+                "Host",
+                "Connection",
+                "sec-ch-ua",
+                "sec-ch-ua-mobile",
+                "sec-ch-ua-platform",
+                "Upgrade-Insecure-Requests",
+                "User-Agent",
+                "Accept",
+                "Sec-Fetch-Site",
+                "Sec-Fetch-Mode",
+                "Sec-Fetch-User",
+                "Sec-Fetch-Dest",
+                "Accept-Encoding",
+                "Accept-Language",
+            ]
+        );
+        assert!(
+            raw_req.contains("Connection: keep-alive\r\n"),
+            "missing Connection: keep-alive in HTTP/1.1 request: {raw_req}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wire_http1_post_json_uses_chrome_cors_context_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://127.0.0.1:{}/api", addr.port());
+
+        let mut emu = resolve_emulation(None).into_emulation();
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+        apply_context_to_default_headers(
+            &mut emu.headers,
+            BrowserFamily::Chromium,
+            RequestContext::Cors,
+            &url,
+            Some(&origin),
+        );
+        let preserver = StealthHeaderPreserver::new(
+            BrowserFamily::Chromium,
+            RequestContext::Cors,
+            &[],
+        );
+        let client = Client::builder()
+            .emulation(emu)
+            .layer(PreserveHeaderLayer { preserver })
+            .http1_only()
+            .no_proxy()
+            .build()
+            .unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            String::from_utf8(raw).unwrap()
+        });
+
+        let body = r#"{"a":1}"#;
+        let resp = client
+            .post(&url)
+            .header("Origin", &origin)
+            .header("Content-Type", "application/json")
+            .header(http::header::CONTENT_LENGTH, body.len())
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), wreq::StatusCode::OK);
+        let raw_req = server_task.await.unwrap();
+
+        let header_lines: Vec<(&str, &str)> = raw_req
+            .split("\r\n")
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+            .map(|line| {
+                let (k, v) = line.split_once(':').unwrap();
+                (k, v.trim())
+            })
+            .collect();
+        let names: Vec<&str> = header_lines.iter().map(|(k, _)| *k).collect();
+
+        assert_eq!(
+            names,
+            vec![
+                "Host",
+                "Connection",
+                "Content-Length",
+                "sec-ch-ua-platform",
+                "User-Agent",
+                "sec-ch-ua",
+                "Content-Type",
+                "sec-ch-ua-mobile",
+                "Accept",
+                "Origin",
+                "Sec-Fetch-Site",
+                "Sec-Fetch-Mode",
+                "Sec-Fetch-Dest",
+                "Accept-Encoding",
+                "Accept-Language",
+            ]
+        );
+        assert!(header_lines.contains(&("Accept", "*/*")));
+        assert!(header_lines.contains(&("Sec-Fetch-Site", "same-origin")));
+        assert!(header_lines.contains(&("Sec-Fetch-Mode", "cors")));
+        assert!(header_lines.contains(&("Sec-Fetch-Dest", "empty")));
+        assert!(!names.contains(&"Upgrade-Insecure-Requests"));
+        assert!(!names.contains(&"Sec-Fetch-User"));
+        assert!(!names.contains(&"Priority"));
+    }
+
+    #[test]
+    fn test_request_context_auto_and_sec_fetch_site() {
+        let get_args = Args::try_parse_from(["wreq", "https://example.com"]).unwrap();
+        assert_eq!(
+            resolve_request_context(&get_args, "GET", false).unwrap(),
+            RequestContext::Navigate
+        );
+
+        let post_args =
+            Args::try_parse_from(["wreq", "--json", "{\"ok\":true}", "https://example.com"])
+                .unwrap();
+        assert_eq!(
+            resolve_request_context(&post_args, "POST", true).unwrap(),
+            RequestContext::Cors
+        );
+
+        let api_get = Args::try_parse_from([
+            "wreq",
+            "-H",
+            "Authorization: Bearer tok",
+            "https://example.com/api",
+        ])
+        .unwrap();
+        assert_eq!(
+            resolve_request_context(&api_get, "GET", false).unwrap(),
+            RequestContext::Cors
+        );
+
+        let forced_nav =
+            Args::try_parse_from(["wreq", "--mode", "navigate", "-X", "POST", "https://example.com"])
+                .unwrap();
+        assert_eq!(
+            resolve_request_context(&forced_nav, "POST", false).unwrap(),
+            RequestContext::Navigate
+        );
+
+        let h3_args = Args::try_parse_from(["wreq", "--http3", "https://quic.browserleaks.com/"])
+            .unwrap();
+        assert!(h3_args.http3_only);
+
+        assert_eq!(
+            compute_sec_fetch_site("https://api.example.com/v1", None),
+            "none"
+        );
+        assert_eq!(
+            compute_sec_fetch_site(
+                "https://api.example.com/v1",
+                Some("https://api.example.com/app")
+            ),
+            "same-origin"
+        );
+        assert_eq!(
+            compute_sec_fetch_site(
+                "https://api.example.com/v1",
+                Some("https://www.example.com/")
+            ),
+            "same-site"
+        );
+        assert_eq!(
+            compute_sec_fetch_site(
+                "https://api.example.com/v1",
+                Some("https://other.org/")
+            ),
+            "cross-site"
+        );
     }
 
     #[test]

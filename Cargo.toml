@@ -9,9 +9,22 @@ name = "wreq"
 path = "src/main.rs"
 
 [dependencies]
-tokio = { version = "1", default-features = false, features = ["rt", "macros"] }
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "net", "time", "sync", "io-util"] }
 wreq = { git = "https://github.com/0x676e67/wreq", branch = "main", default-features = false, features = ["tokio-rt", "http2", "gzip", "brotli", "zstd", "deflate", "socks", "cookies", "form", "multipart", "chromium-roots"] }
 wreq-util = { git = "https://github.com/0x676e67/wreq-util", branch = "main", default-features = false, features = ["emulation", "emulation-chromium-pki", "emulation-compression", "doh"] }
+http = "1.4"
+bytes = "1.11"
+http-body-util = "0.1"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+tower = { version = "0.5", default-features = false }
+btls = { git = "https://github.com/0x676e67/btls", branch = "main" }
+netty = { git = "https://github.com/0x676e67/netty", branch = "main", default-features = false, features = ["http2", "http3", "http3-datagram"] }
+quic = { git = "https://github.com/0x676e67/quic", branch = "main", default-features = false, features = ["btls", "runtime-tokio"] }
+quic-proto = { git = "https://github.com/0x676e67/quic", branch = "main", default-features = false }
+http3-quic = { git = "https://github.com/0x676e67/http3", branch = "main" }
+brotli = { version = "9", default-features = false, features = ["std"] }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+zstd = { version = "0.14", default-features = false }
 chromium-roots = "0.1"
 clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 
@@ -29,3 +42,8 @@ btls-sys = { git = "https://github.com/0x676e67/btls", branch = "main" }
 tokio-btls = { git = "https://github.com/0x676e67/btls", branch = "main" }
 http2 = { git = "https://github.com/0x676e67/http2", branch = "master" }
 netty = { git = "https://github.com/0x676e67/netty", branch = "main" }
+quic = { git = "https://github.com/0x676e67/quic", branch = "main" }
+quic-proto = { git = "https://github.com/0x676e67/quic", branch = "main" }
+http3 = { git = "https://github.com/0x676e67/http3", branch = "main" }
+http3-datagram = { git = "https://github.com/0x676e67/http3", branch = "main" }
+http3-quic = { git = "https://github.com/0x676e67/http3", branch = "main" }
