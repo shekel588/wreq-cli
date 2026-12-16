@@ -1,12 +1,12 @@
 {
-  "version": "6.0.0-rc.31.4",
+  "version": "6.0.0-rc.31.6",
   "description": "Fast stealth HTTP client with browser TLS & HTTP/2 impersonation",
   "homepage": "https://github.com/shekel588/wreq-cli",
   "license": "Apache-2.0",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/shekel588/wreq-cli/releases/download/v6.0.0-rc.31.4/wreq-windows-x64.zip",
-      "hash": "fb33938d3bacb1a331d0bb96758f10cfe4e0a35a03290fb823171eb5e0661d93",
+      "url": "https://github.com/shekel588/wreq-cli/releases/download/v6.0.0-rc.31.6/wreq-windows-x64.zip",
+      "hash": "80e29f33c0f55b385bc8fe28c49994446062263f9e164b23b4dde4c5bd5acc1c",
       "bin": "wreq.exe"
     }
   },
