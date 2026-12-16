@@ -1397,7 +1397,11 @@ impl<B: bytes::Buf> netty::rt::quic::OpenStreams<B> for QuicCompatWithDatagrams 
     }
 
     fn close(&mut self, code: u64, reason: &[u8]) {
-        self.compat.close(code, reason);
+        <netty::rt::quic::Compat<http3_quic::Connection> as netty::rt::quic::OpenStreams<B>>::close(
+            &mut self.compat,
+            code,
+            reason,
+        );
     }
 }
 
@@ -1411,18 +1415,26 @@ impl<B: bytes::Buf> netty::rt::quic::Connection<B> for QuicCompatWithDatagrams {
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<Option<Self::RecvStream>, netty::rt::quic::ConnectionError>> {
-        self.compat.poll_accept_recv(cx)
+        <netty::rt::quic::Compat<http3_quic::Connection> as netty::rt::quic::Connection<B>>::poll_accept_recv(
+            &mut self.compat,
+            cx,
+        )
     }
 
     fn poll_accept_bidi(
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<Option<Self::BidiStream>, netty::rt::quic::ConnectionError>> {
-        self.compat.poll_accept_bidi(cx)
+        <netty::rt::quic::Compat<http3_quic::Connection> as netty::rt::quic::Connection<B>>::poll_accept_bidi(
+            &mut self.compat,
+            cx,
+        )
     }
 
     fn opener(&self) -> Self::OpenStreams {
-        self.compat.opener()
+        <netty::rt::quic::Compat<http3_quic::Connection> as netty::rt::quic::Connection<B>>::opener(
+            &self.compat,
+        )
     }
 }
 
@@ -1465,7 +1477,6 @@ impl netty::rt::quic::RecvDatagram for QuicDatagramReceiver {
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<Option<Bytes>, netty::rt::quic::ConnectionError>> {
-        use futures_util::Stream;
         match self.0.as_mut().poll_next(cx) {
             std::task::Poll::Ready(res) => {
                 std::task::Poll::Ready(res.transpose().map_err(map_quic_conn_err))
@@ -2104,6 +2115,7 @@ async fn execute_http3_request(
                             }
                         }
                         Cookies::Empty => {}
+                        _ => {}
                     }
                 }
                 if !headers.contains_key(http::header::COOKIE) && !args.cookies.is_empty() {
@@ -2832,9 +2844,9 @@ mod tests {
         let emu = resolve_emulation(None).into_emulation();
         let tls = emu.tls_options.expect("Chrome 157 must have TLS options");
 
-        assert!(tls.grease_enabled);
+        assert_eq!(tls.grease_enabled, Some(true));
         assert_eq!(tls.grease_sigalgs_enabled, Some(true));
-        assert!(tls.permute_extensions);
+        assert_eq!(tls.permute_extensions, Some(true));
         assert!(tls.pre_shared_key);
         assert!(tls.alps_use_new_codepoint);
         assert_eq!(tls.min_tls_version, Some(TlsVersion::TLS_1_2));
