@@ -47,14 +47,23 @@ jobs:
       - name: Build static musl binary with native Alpine C++ and Rust
         if: matrix.flavor == 'musl'
         run: |
-          docker run --rm -v "$PWD:/src" -w /src rust:1-alpine3.23 sh -ec '
-            apk add --no-cache build-base clang21-dev clang21 cmake git go linux-headers perl pkgconf
-            rustc -vV
-            g++ --version
-            test -f "$(g++ -print-file-name=libstdc++.a)"
-            export RUSTFLAGS="-C target-feature=+crt-static"
-            cargo build --release --locked --target x86_64-unknown-linux-musl --bin wreq
-          '
+          docker run --rm -i -v "$PWD:/src" -w /src rust:1-alpine3.23 sh -e <<'ALPINE'
+          apk add --no-cache build-base clang21-dev clang21 cmake git go linux-headers perl pkgconf
+          test -f "$(g++ -print-file-name=libstdc++.a)"
+
+          # bindgen dlopens libclang. Cargo omits --target for host tools only.
+          export RUSTC_WRAPPER=/tmp/rustc-wrapper
+          cat > "$RUSTC_WRAPPER" <<'WRAPPER'
+          #!/bin/sh
+          case " $* " in
+            *" --target "*) exec "$@" ;;
+            *) exec "$@" -Ctarget-feature=-crt-static ;;
+          esac
+          WRAPPER
+          chmod +x "$RUSTC_WRAPPER"
+          export RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build --release --locked --target x86_64-unknown-linux-musl --bin wreq
+          ALPINE
           cp target/x86_64-unknown-linux-musl/release/wreq "$OUT"
 
       - name: Setup Rust
