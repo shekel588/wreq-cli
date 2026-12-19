@@ -1,0 +1,97 @@
+name: Linux Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to attach the Linux binaries to'
+        required: true
+        default: 'v6.0.0-rc.31.6'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      # One target failing must not cancel the other
+      fail-fast: false
+      matrix:
+        include:
+          # Dynamic glibc build: mainstream modern distros (Debian/Ubuntu/RHEL/...)
+          - target: x86_64-unknown-linux-gnu
+            out: wreq-linux-x86_64-glibc
+          # Static musl build: single self-contained ELF, runs on ANY x86_64
+          # Linux (glibc or musl, old or new, Alpine, scratch containers).
+          - target: x86_64-unknown-linux-musl
+            out: wreq-linux-x86_64
+    env:
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CXX_x86_64_unknown_linux_musl: musl-g++
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+    steps:
+      - name: Checkout the exact released source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 1
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install native build dependencies (BoringSSL / zstd / NASM)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake g++ nasm perl pkg-config musl-tools
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin wreq
+
+      - name: Verify binary
+        run: |
+          BIN="target/${{ matrix.target }}/release/wreq"
+          echo "--- file ---"
+          file "$BIN"
+          echo "--- version ---"
+          "$BIN" --version
+          echo "--- ldd (statically linked / empty = good for musl) ---"
+          ldd "$BIN" || true
+
+      - name: Smoke test (real HTTPS request)
+        continue-on-error: true
+        run: ./target/${{ matrix.target }}/release/wreq -I -m 15 https://example.com || true
+
+      - name: Package assets
+        run: |
+          BIN="target/${{ matrix.target }}/release/wreq"
+          OUT="${{ matrix.out }}"
+          cp "$BIN" "$OUT"
+          chmod +x "$OUT"
+          sha256sum "$OUT" > "$OUT.sha256"
+          tar -czf "$OUT.tar.gz" "$OUT" "$OUT.sha256"
+          ls -l "$OUT" "$OUT.sha256" "$OUT.tar.gz"
+
+      - name: Attach Linux binaries to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          # Release already exists; create it only if missing.
+          gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "$REPO" --title "$TAG" \
+              --notes "Linux binaries (glibc + static musl)" || true
+          gh release upload "$TAG" \
+            "${{ matrix.out }}" "${{ matrix.out }}.sha256" "${{ matrix.out }}.tar.gz" \
+            --repo "$REPO" --clobber
