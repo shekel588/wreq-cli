@@ -2,6 +2,14 @@
 
 Single binary wrapping [wreq](https://github.com/0x676e67/wreq)/btls: real-browser TLS & HTTP/2 fingerprint impersonation. Scoop manifest: `bucket/wreq.json`.
 
+## Install or update on Linux x86_64
+
+```sh
+curl -fsSL https://github.com/shekel588/wreq-cli/raw/main/install.sh | sh
+```
+
+The installer verifies the SHA-256 checksum of the [static musl binary](https://github.com/shekel588/wreq-cli/releases/latest/download/wreq-linux-x86_64) before replacing `wreq`. It installs to `~/.local/bin` for your user or `/usr/local/bin` as root. If needed, run `export PATH="$HOME/.local/bin:$PATH"` and check `wreq --version`.
+
 ## Default Behavior: 100% Chrome 157 Out-of-the-Box
 
 By default, calling `wreq <URL>` with no extra flags behaves **in exact accordance with a real Chrome 157 browser on your host OS**:

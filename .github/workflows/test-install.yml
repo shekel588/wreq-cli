@@ -1,0 +1,34 @@
+name: Test Linux installer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [install.sh, .github/workflows/test-install.yml]
+
+permissions: {}
+
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Install and update as an unprivileged user on Ubuntu
+        shell: bash
+        run: |
+          export HOME="$RUNNER_TEMP/test-home"
+          export PATH="$HOME/.local/bin:$PATH"
+          for attempt in 1 2; do
+            curl -fsSL https://github.com/shekel588/wreq-cli/raw/main/install.sh | sh
+            test "$(command -v wreq)" = "$HOME/.local/bin/wreq"
+            wreq --version
+          done
+
+      - name: Install as root on Alpine
+        run: |
+          docker run --rm alpine:3.23 sh -ec '
+            apk add --no-cache curl
+            curl -fsSL https://github.com/shekel588/wreq-cli/raw/main/install.sh | sh
+            test "$(command -v wreq)" = /usr/local/bin/wreq
+            wreq --version
+          '

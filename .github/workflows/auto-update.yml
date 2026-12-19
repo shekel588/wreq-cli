@@ -194,3 +194,9 @@ jobs:
             git commit -m "chore(scoop): update manifest for ${{ env.TAG }}"
             git push origin main
           }
+
+  linux-release:
+    needs: [check-upstream, build-release]
+    uses: ./.github/workflows/linux-release.yml
+    with:
+      tag: ${{ needs.check-upstream.outputs.tag }}
