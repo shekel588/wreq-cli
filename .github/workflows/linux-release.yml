@@ -7,6 +7,10 @@ on:
         description: 'Existing release tag to attach the Linux binaries to'
         required: true
         default: 'v6.0.0-rc.31.6'
+      only:
+        description: 'all | glibc | musl — rebuild only one target'
+        required: true
+        default: 'all'
 
 permissions:
   contents: write
@@ -24,41 +28,63 @@ jobs:
           # Dynamic glibc build: mainstream modern distros (Debian/Ubuntu/RHEL/...)
           - target: x86_64-unknown-linux-gnu
             out: wreq-linux-x86_64-glibc
+            flavor: glibc
           # Static musl build: single self-contained ELF, runs on ANY x86_64
           # Linux (glibc or musl, old or new, Alpine, scratch containers).
           - target: x86_64-unknown-linux-musl
             out: wreq-linux-x86_64
+            flavor: musl
     env:
-      CC_x86_64_unknown_linux_musl: musl-gcc
-      CXX_x86_64_unknown_linux_musl: musl-g++
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      # musl-tools ships /usr/bin/musl-gcc only. There is NO musl-g++ binary.
+      # btls-sys forwards CXX_<target> straight into -DCMAKE_CXX_COMPILER
+      # (see btls-sys/build/main.rs), so it must be a real existing compiler.
+      # musl-gcc is a GCC driver and handles C++ sources as well.
+      CC_x86_64_unknown_linux_musl: /usr/bin/musl-gcc
+      CXX_x86_64_unknown_linux_musl: /usr/bin/musl-gcc
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: /usr/bin/musl-gcc
     steps:
+      # `matrix` is not available in jobs.<id>.if, so the filter is per-step.
       - name: Checkout the exact released source
+        if: ${{ inputs.only == 'all' || inputs.only == matrix.flavor }}
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag }}
           fetch-depth: 1
 
       - name: Setup Rust
+        if: ${{ inputs.only == 'all' || inputs.only == matrix.flavor }}
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
       - name: Install native build dependencies (BoringSSL / zstd / NASM)
+        if: ${{ inputs.only == 'all' || inputs.only == matrix.flavor }}
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake g++ nasm perl pkg-config musl-tools
+            cmake g++ nasm perl pkg-config musl-tools libclang-dev
+
+      - name: Show which compilers we actually give to CMake
+        if: ${{ inputs.only == 'all' || inputs.only == matrix.flavor }}
+        run: |
+          echo "CC  = ${CC_x86_64_unknown_linux_musl:-<unset>}"
+          echo "CXX = ${CXX_x86_64_unknown_linux_musl:-<unset>}"
+          for c in /usr/bin/musl-gcc g++ cmake nasm clang; do
+            if command -v "$c" >/dev/null; then echo "OK $c -> $(command -v $c)"; fi
+          done
 
       - name: Cache Cargo
+        if: ${{ inputs.only == 'all' || inputs.only == matrix.flavor }}
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
 
       - name: Build release binary
+        if: ${{ inputs.only == 'all' || inputs.only == matrix.flavor }}
         run: cargo build --release --locked --target ${{ matrix.target }} --bin wreq
 
       - name: Verify binary
+        if: ${{ inputs.only == 'all' || inputs.only == matrix.flavor }}
         run: |
           BIN="target/${{ matrix.target }}/release/wreq"
           echo "--- file ---"
@@ -67,12 +93,16 @@ jobs:
           "$BIN" --version
           echo "--- ldd (statically linked / empty = good for musl) ---"
           ldd "$BIN" || true
+          echo "--- readelf interpreter ---"
+          readelf -l "$BIN" | grep -i interpreter || echo "(no PT_INTERP = static)"
 
       - name: Smoke test (real HTTPS request)
+        if: ${{ inputs.only == 'all' || inputs.only == matrix.flavor }}
         continue-on-error: true
         run: ./target/${{ matrix.target }}/release/wreq -I -m 15 https://example.com || true
 
       - name: Package assets
+        if: ${{ inputs.only == 'all' || inputs.only == matrix.flavor }}
         run: |
           BIN="target/${{ matrix.target }}/release/wreq"
           OUT="${{ matrix.out }}"
@@ -83,6 +113,7 @@ jobs:
           ls -l "$OUT" "$OUT.sha256" "$OUT.tar.gz"
 
       - name: Attach Linux binaries to the release
+        if: ${{ inputs.only == 'all' || inputs.only == matrix.flavor }}
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
