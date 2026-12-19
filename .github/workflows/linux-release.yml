@@ -6,123 +6,107 @@ on:
       tag:
         description: 'Existing release tag to attach the Linux binaries to'
         required: true
-        default: 'v6.0.0-rc.31.6'
+        type: string
       only:
-        description: 'all | glibc | musl — rebuild only one target'
+        description: 'Linux build to publish'
         required: true
-        default: 'all'
+        type: choice
+        options: [all, musl, glibc]
+        default: all
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      only:
+        type: string
+        default: all
 
 permissions:
   contents: write
 
 jobs:
   build:
-    name: Build ${{ matrix.target }}
+    name: Build Linux x86_64 (${{ matrix.flavor }})
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 30
     strategy:
-      # One target failing must not cancel the other
       fail-fast: false
       matrix:
-        include:
-          # Dynamic glibc build: mainstream modern distros (Debian/Ubuntu/RHEL/...)
-          - target: x86_64-unknown-linux-gnu
-            out: wreq-linux-x86_64-glibc
-            flavor: glibc
-          # Static musl build: single self-contained ELF, runs on ANY x86_64
-          # Linux (glibc or musl, old or new, Alpine, scratch containers).
-          - target: x86_64-unknown-linux-musl
-            out: wreq-linux-x86_64
-            flavor: musl
+        flavor: ${{ fromJSON(inputs.only == 'musl' && '["musl"]' || inputs.only == 'glibc' && '["glibc"]' || '["musl","glibc"]') }}
     env:
-      # musl-tools ships /usr/bin/musl-gcc only. There is NO musl-g++ binary.
-      # btls-sys forwards CXX_<target> straight into -DCMAKE_CXX_COMPILER
-      # (see btls-sys/build/main.rs), so it must be a real existing compiler.
-      # musl-gcc is a GCC driver and handles C++ sources as well.
-      CC_x86_64_unknown_linux_musl: /usr/bin/musl-gcc
-      CXX_x86_64_unknown_linux_musl: /usr/bin/musl-gcc
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: /usr/bin/musl-gcc
+      TAG: ${{ inputs.tag }}
+      OUT: wreq-linux-x86_64${{ matrix.flavor == 'glibc' && '-glibc' || '' }}
     steps:
-      # `matrix` is not available in jobs.<id>.if, so the filter is per-step.
       - name: Checkout the exact released source
-        if: ${{ inputs.only == 'all' || inputs.only == matrix.flavor }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.tag }}
-          fetch-depth: 1
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Build static musl binary with native Alpine C++ and Rust
+        if: matrix.flavor == 'musl'
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src rust:1-alpine3.23 sh -ec '
+            apk add --no-cache build-base clang21-dev clang21 cmake git go linux-headers perl pkgconf
+            rustc -vV
+            g++ --version
+            test -f "$(g++ -print-file-name=libstdc++.a)"
+            export RUSTFLAGS="-C target-feature=+crt-static"
+            cargo build --release --locked --target x86_64-unknown-linux-musl --bin wreq
+          '
+          cp target/x86_64-unknown-linux-musl/release/wreq "$OUT"
 
       - name: Setup Rust
-        if: ${{ inputs.only == 'all' || inputs.only == matrix.flavor }}
+        if: matrix.flavor == 'glibc'
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Install native build dependencies (BoringSSL / zstd / NASM)
-        if: ${{ inputs.only == 'all' || inputs.only == matrix.flavor }}
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cmake g++ nasm perl pkg-config musl-tools libclang-dev
-
-      - name: Show which compilers we actually give to CMake
-        if: ${{ inputs.only == 'all' || inputs.only == matrix.flavor }}
-        run: |
-          echo "CC  = ${CC_x86_64_unknown_linux_musl:-<unset>}"
-          echo "CXX = ${CXX_x86_64_unknown_linux_musl:-<unset>}"
-          for c in /usr/bin/musl-gcc g++ cmake nasm clang; do
-            if command -v "$c" >/dev/null; then echo "OK $c -> $(command -v $c)"; fi
-          done
 
       - name: Cache Cargo
-        if: ${{ inputs.only == 'all' || inputs.only == matrix.flavor }}
+        if: matrix.flavor == 'glibc'
         uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
 
-      - name: Build release binary
-        if: ${{ inputs.only == 'all' || inputs.only == matrix.flavor }}
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin wreq
-
-      - name: Verify binary
-        if: ${{ inputs.only == 'all' || inputs.only == matrix.flavor }}
+      - name: Build glibc binary
+        if: matrix.flavor == 'glibc'
         run: |
-          BIN="target/${{ matrix.target }}/release/wreq"
-          echo "--- file ---"
-          file "$BIN"
-          echo "--- version ---"
-          "$BIN" --version
-          echo "--- ldd (statically linked / empty = good for musl) ---"
-          ldd "$BIN" || true
-          echo "--- readelf interpreter ---"
-          readelf -l "$BIN" | grep -i interpreter || echo "(no PT_INTERP = static)"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ nasm perl pkg-config libclang-dev
+          cargo build --release --locked --bin wreq
+          cp target/release/wreq "$OUT"
 
-      - name: Smoke test (real HTTPS request)
-        if: ${{ inputs.only == 'all' || inputs.only == matrix.flavor }}
-        continue-on-error: true
-        run: ./target/${{ matrix.target }}/release/wreq -I -m 15 https://example.com || true
+      - name: Reject dynamic dependencies and run without system libraries
+        if: matrix.flavor == 'musl'
+        run: |
+          file "$OUT"
+          elf=$(readelf -lW -dW "$OUT")
+          if [[ "$elf" == *INTERP* || "$elf" == *NEEDED* ]]; then
+            echo "$elf"
+            exit 1
+          fi
+          root=$(mktemp -d)
+          chmod 755 "$root"
+          install -m 755 "$OUT" "$root/wreq"
+          sudo chroot --userspec=65534:65534 "$root" /wreq --version
+
+      - name: Verify version and HTTPS
+        shell: bash
+        run: |
+          version=$("./$OUT" --version)
+          echo "$version"
+          [[ "$version" == "wreq ${TAG#v}" ]]
+          "./$OUT" -I -m 20 --retry 2 https://example.com 2>&1 | tee "$RUNNER_TEMP/headers"
+          grep -E '^HTTP/[^ ]+ 2[0-9]{2}' "$RUNNER_TEMP/headers"
 
       - name: Package assets
-        if: ${{ inputs.only == 'all' || inputs.only == matrix.flavor }}
         run: |
-          BIN="target/${{ matrix.target }}/release/wreq"
-          OUT="${{ matrix.out }}"
-          cp "$BIN" "$OUT"
-          chmod +x "$OUT"
           sha256sum "$OUT" > "$OUT.sha256"
           tar -czf "$OUT.tar.gz" "$OUT" "$OUT.sha256"
-          ls -l "$OUT" "$OUT.sha256" "$OUT.tar.gz"
 
-      - name: Attach Linux binaries to the release
-        if: ${{ inputs.only == 'all' || inputs.only == matrix.flavor }}
+      - name: Publish to existing release and verify downloaded asset
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
-          REPO: ${{ github.repository }}
         run: |
-          # Release already exists; create it only if missing.
-          gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1 || \
-            gh release create "$TAG" --repo "$REPO" --title "$TAG" \
-              --notes "Linux binaries (glibc + static musl)" || true
-          gh release upload "$TAG" \
-            "${{ matrix.out }}" "${{ matrix.out }}.sha256" "${{ matrix.out }}.tar.gz" \
-            --repo "$REPO" --clobber
+          gh release upload "$TAG" "$OUT" "$OUT.sha256" "$OUT.tar.gz" --clobber
+          gh release download "$TAG" -p "$OUT" -p "$OUT.sha256" -D downloaded
+          cmp "$OUT" "downloaded/$OUT"
+          cd downloaded
+          sha256sum -c "$OUT.sha256"
