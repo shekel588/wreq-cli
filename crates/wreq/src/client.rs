@@ -24,7 +24,7 @@ use http::header::{HeaderMap, HeaderValue, USER_AGENT};
 use netty::body::Incoming;
 use tower::{
     BoxError, Layer, Service, ServiceBuilder, ServiceExt,
-    retry::{Retry, RetryLayer},
+    retry::RetryLayer,
     util::{BoxCloneSyncService, BoxCloneSyncServiceLayer, Either, Oneshot},
 };
 
@@ -64,7 +64,7 @@ use crate::{
     IntoUri, Method, Proxy,
     conn::{
         BoxedConnectorLayer, BoxedTransportConnector, Conn, Unnameable,
-        connector::{Connector, ConnectorBuilder},
+        connector::ConnectorBuilder,
         http::HttpConnect,
         net::SocketBindOptions,
     },

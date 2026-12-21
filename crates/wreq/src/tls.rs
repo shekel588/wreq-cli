@@ -148,7 +148,7 @@ impl std::hash::Hash for EchGrease {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         std::mem::discriminant(self).hash(state);
         if let Self::Aead(aead) = self {
-            std::mem::discriminant(aead).hash(state);
+            (*aead == EchGreaseAead::AES_128_GCM).hash(state);
         }
     }
 }

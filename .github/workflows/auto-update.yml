@@ -85,7 +85,7 @@ jobs:
 
           # Sync Cargo.lock with new package version
           cargo update -p wreq-cli
-          cargo check --quiet || true
+          # (Cargo.lock updated by cargo update -p wreq-cli above)
 
           # Commit and tag
           git config user.name "github-actions[bot]"
@@ -125,6 +125,8 @@ jobs:
 
       - name: Cache Cargo Dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Build & Test Release Binary
         env:

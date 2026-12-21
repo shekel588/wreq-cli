@@ -38,7 +38,7 @@ const MAX_REDIRECT_DRAIN_BYTES: usize = 256 * 1024;
 
 /// State held while draining a bounded redirect response body before issuing
 /// the follow-up request.
-struct Draining<Response> {
+pub struct Draining<Response> {
     res: Response,
     remaining: usize,
     next: Request<Body>,
