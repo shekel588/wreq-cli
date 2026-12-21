@@ -2372,7 +2372,7 @@ dependencies = [
 
 [[package]]
 name = "wreq-cli"
-version = "6.0.0-rc.31.7"
+version = "6.0.0-rc.31.6"
 dependencies = [
  "brotli",
  "btls",
@@ -2385,6 +2385,7 @@ dependencies = [
  "http-body-util",
  "http3-quic",
  "netty",
+ "once_cell",
  "quic",
  "quic-proto",
  "tokio",
