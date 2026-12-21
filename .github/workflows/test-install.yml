@@ -1,15 +1,16 @@
-name: Test Linux installer
+name: Test installers
 
 on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [install.sh, .github/workflows/test-install.yml]
+    paths: [install.sh, install.ps1, .github/workflows/test-install.yml]
 
 permissions: {}
 
 jobs:
-  install:
+  install-linux:
+    name: Linux (install.sh)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -32,3 +33,29 @@ jobs:
             test "$(command -v wreq)" = /usr/local/bin/wreq
             wreq --version
           '
+
+  install-windows:
+    name: Windows (install.ps1 via irm | iex)
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install and update via PowerShell 5.1 (ExecutionPolicy Bypass + irm | iex)
+        shell: cmd
+        run: |
+          set "WREQ_INSTALL_DIR=%RUNNER_TEMP%\wreq-ps5"
+          powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://github.com/shekel588/wreq-cli/raw/main/install.ps1 | iex"
+          powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://github.com/shekel588/wreq-cli/raw/main/install.ps1 | iex"
+          "%WREQ_INSTALL_DIR%\wreq.exe" --version
+
+      - name: Install via PowerShell 7 (irm | iex) and local -File flags
+        shell: pwsh
+        run: |
+          $env:WREQ_INSTALL_DIR = "$env:RUNNER_TEMP\wreq-ps7"
+          irm https://github.com/shekel588/wreq-cli/raw/main/install.ps1 | iex
+          & "$env:WREQ_INSTALL_DIR\wreq.exe" --version
+
+          $localDir = "$env:RUNNER_TEMP\wreq-local"
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -InstallDir $localDir
+          & "$localDir\wreq.exe" --version

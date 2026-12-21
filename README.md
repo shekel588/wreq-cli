@@ -2,6 +2,28 @@
 
 Single binary wrapping [wreq](https://github.com/0x676e67/wreq)/btls: real-browser TLS & HTTP/2 fingerprint impersonation. Scoop manifest: `bucket/wreq.json`.
 
+## Install or update on Windows x64
+
+PowerShell (5.1 or 7+):
+
+```powershell
+irm https://github.com/shekel588/wreq-cli/raw/main/install.ps1 | iex
+```
+
+From cmd, Win+R, or anywhere regardless of `ExecutionPolicy`:
+
+```cmd
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://github.com/shekel588/wreq-cli/raw/main/install.ps1 | iex"
+```
+
+The Windows installer verifies the SHA-256 checksum of [wreq-windows-x64.zip](https://github.com/shekel588/wreq-cli/releases/latest/download/wreq-windows-x64.zip), checks the extracted binary before replacing `%LOCALAPPDATA%\Programs\wreq\wreq.exe`, and adds it to your User `PATH`. Optional env overrides: `WREQ_VERSION` (e.g. `6.0.0-rc.31.8`) and `WREQ_INSTALL_DIR`.
+
+Via Scoop:
+
+```powershell
+irm https://github.com/shekel588/wreq-cli/raw/main/install-or-update.ps1 | iex
+```
+
 ## Install or update on Linux x86_64
 
 ```sh
