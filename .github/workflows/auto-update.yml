@@ -84,6 +84,7 @@ jobs:
           sed -i "0,/^version = .*/s/^version = .*/version = \"$NEW_VERSION\"/" Cargo.toml
 
           # Sync Cargo.lock with new package version
+          cargo update -p wreq-cli
           cargo check --quiet || true
 
           # Commit and tag
@@ -139,7 +140,10 @@ jobs:
           $ver = .\target\release\wreq.exe --version
           Write-Host "Verified binary: $ver ($($exe.Length) bytes)"
           .\target\release\wreq.exe
+          .\target\release\wreq.exe --list-profiles
           .\target\release\wreq.exe -I -m 10 https://example.com
+          .\target\release\wreq.exe -e okhttp -I -m 10 https://example.com
+          .\target\release\wreq.exe -e chrome_157@android -I -m 10 https://example.com
 
       - name: Package Release Assets & Compute Hashes
         id: pkg

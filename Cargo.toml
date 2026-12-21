@@ -10,8 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "net", "time", "sync", "io-util"] }
-wreq = { git = "https://github.com/0x676e67/wreq", branch = "main", default-features = false, features = ["tokio-rt", "http2", "gzip", "brotli", "zstd", "deflate", "socks", "cookies", "form", "multipart", "chromium-roots"] }
-wreq-util = { git = "https://github.com/0x676e67/wreq-util", branch = "main", default-features = false, features = ["emulation", "emulation-chromium-pki", "emulation-compression", "doh"] }
+wreq = { path = "crates/wreq", default-features = false, features = ["tokio-rt", "http2", "gzip", "brotli", "zstd", "deflate", "socks", "cookies", "cookies-psl", "charset", "query", "form", "json", "multipart", "stream", "hickory-dns", "system-proxy", "chromium-roots"] }
+wreq-util = { path = "crates/wreq-util", default-features = false, features = ["emulation", "emulation-serde", "emulation-chromium-pki", "emulation-compression", "doh", "tower-client-hints", "tower-delay", "ws", "ws-json", "ws-query", "tokio-rt"] }
 http = "1.4"
 bytes = "1.11"
 http-body-util = "0.1"
@@ -36,7 +36,8 @@ strip = "symbols"
 opt-level = "z"
 
 [patch.crates-io]
-wreq = { git = "https://github.com/0x676e67/wreq", branch = "main" }
+wreq = { path = "crates/wreq" }
+wreq-util = { path = "crates/wreq-util" }
 btls = { git = "https://github.com/0x676e67/btls", branch = "main" }
 btls-sys = { git = "https://github.com/0x676e67/btls", branch = "main" }
 tokio-btls = { git = "https://github.com/0x676e67/btls", branch = "main" }

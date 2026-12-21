@@ -18,6 +18,7 @@ use wreq::tls::trust::{CertStore, Identity};
 use wreq::tls::TlsVersion;
 use wreq::{Client, IntoEmulation, NoProxy, Proxy};
 use wreq_util::dns::{DohProvider, DohResolver};
+use wreq_util::tower::client_hints::{self as client_hints, ClientHintsLayer, Hints};
 use wreq_util::{Emulation, Platform, Profile};
 
 #[derive(Parser, Debug)]
@@ -43,9 +44,13 @@ struct Args {
     #[arg(short = 'X', long = "method", alias = "request")]
     method: Option<String>,
 
-    /// Fingerprint override. Default: Chrome 157 profile matching the host OS (already enabled).
-    /// Do not pass -e on Windows (or any host): it is enabled by default.
-    /// Use only to cross-impersonate: firefox | safari | edge | chrome_154 | chrome_137 | weighted | random.
+    /// Fingerprint profile override. Default: Chrome 157 profile matching the host OS (already enabled).
+    /// Supports all 147 wreq-util profiles (chrome_100..chrome_157, okhttp_3.9..okhttp_5,
+    /// firefox_109..firefox_162, firefox_android_135, safari_15.3..safari_26.4, safari_ios_*,
+    /// safari_ipad_*, edge_101..edge_148, opera_116..opera_131, weighted, random) plus family
+    /// aliases (chrome, okhttp, okhttp3, okhttp4, okhttp5, firefox, safari, safari_ios, safari_ipad,
+    /// edge, opera) and inline platform syntax (e.g. -e chrome_157@android, -e firefox_162@android).
+    /// Use --list-profiles to print all available profiles and platforms.
     #[arg(
         short = 'e',
         long = "emulation",
@@ -53,6 +58,20 @@ struct Args {
         short_alias = 'i'
     )]
     emulation: Option<String>,
+
+    /// Target OS platform for emulation (windows | macos | linux | android | ios).
+    /// Defaults to Android for OkHttp/Firefox-Android, iOS for Safari-iOS/iPad, macOS for Safari,
+    /// and the current host OS for Chrome/Firefox/Edge/Opera.
+    #[arg(short = 'p', long = "platform", alias = "os")]
+    platform: Option<String>,
+
+    /// List all supported emulation profiles and platforms and exit
+    #[arg(long = "list-profiles", alias = "profiles")]
+    list_profiles: bool,
+
+    /// Disable automatic User-Agent Client Hints (Accept-CH / Critical-CH) negotiation on Chromium profiles
+    #[arg(long = "no-client-hints")]
+    no_client_hints: bool,
 
     /// Add/override header on top of Chrome's default headers (e.g. -H "Authorization: Bearer xxx")
     #[arg(short = 'H', long = "header")]
@@ -298,105 +317,303 @@ fn host_platform() -> Platform {
         Platform::MacOS
     } else if cfg!(target_os = "linux") {
         Platform::Linux
+    } else if cfg!(target_os = "android") {
+        Platform::Android
+    } else if cfg!(target_os = "ios") {
+        Platform::IOS
     } else {
         Platform::Windows
     }
 }
 
-fn platform_name(platform: Platform) -> String {
+fn platform_name(platform: Platform) -> &'static str {
     match platform {
-        Platform::Windows => "Windows".into(),
-        Platform::MacOS => "macOS".into(),
-        Platform::Linux => "Linux".into(),
-        Platform::Android => "Android".into(),
-        Platform::IOS => "iOS".into(),
-        _ => "host OS".into(),
+        Platform::Windows => "Windows",
+        Platform::MacOS => "macOS",
+        Platform::Linux => "Linux",
+        Platform::Android => "Android",
+        Platform::IOS => "iOS",
+        _ => "host OS",
+    }
+}
+
+fn parse_platform(raw: &str) -> Result<Platform, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "windows" | "win" | "win32" | "win64" => Ok(Platform::Windows),
+        "macos" | "mac" | "osx" | "darwin" => Ok(Platform::MacOS),
+        "linux" | "gnu" | "ubuntu" => Ok(Platform::Linux),
+        "android" => Ok(Platform::Android),
+        "ios" | "iphone" | "ipad" | "ipados" => Ok(Platform::IOS),
+        other => Err(format!(
+            "unknown platform '{other}'. Valid platforms: windows, macos, linux, android, ios"
+        )),
+    }
+}
+
+fn default_platform_for_profile(profile: Profile) -> Platform {
+    let name = profile.as_str();
+    if name.starts_with("okhttp_") || name.starts_with("firefox_android_") {
+        Platform::Android
+    } else if name.starts_with("safari_ios_") || name.starts_with("safari_ipad_") {
+        Platform::IOS
+    } else if name.starts_with("safari_") {
+        Platform::MacOS
+    } else {
+        host_platform()
     }
 }
 
 fn profile_label(profile: &Profile) -> String {
-    match profile {
-        Profile::Chrome157 => "Chrome 157".into(),
-        Profile::Chrome154 => "Chrome 154".into(),
-        Profile::Chrome137 => "Chrome 137".into(),
-        Profile::Firefox152 => "Firefox 152".into(),
-        Profile::Firefox136 => "Firefox 136".into(),
-        Profile::Safari26_4 => "Safari 26.4".into(),
-        Profile::Safari26 => "Safari 26".into(),
-        Profile::Edge148 => "Edge 148".into(),
-        Profile::Edge137 => "Edge 137".into(),
-        Profile::Opera131 => "Opera 131".into(),
-        Profile::OkHttp5 => "OkHttp 5".into(),
-        _ => format!("{profile:?}"),
-    }
+    format!("{} ({:?})", profile.as_str(), profile)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EmulationChoice {
     Fixed(Profile, Platform),
+    WeightedRandom(Option<Platform>),
+    UniformRandom(Option<Platform>),
+}
+
+fn compact_profile_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, '_' | '-' | '.'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+enum ParsedProfileTarget {
+    Profile(Profile),
     WeightedRandom,
     UniformRandom,
 }
 
-fn classify_emulation(explicit: Option<&str>) -> EmulationChoice {
-    let norm = explicit.map(|s| s.trim().to_ascii_lowercase());
-    match norm.as_deref() {
-        None | Some("chrome" | "default" | "etalon" | "chrome_157" | "chrome157") => {
-            EmulationChoice::Fixed(Profile::Chrome157, host_platform())
+fn parse_profile_name(raw: &str) -> Result<ParsedProfileTarget, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(ParsedProfileTarget::Profile(Profile::Chrome157));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "chrome" | "default" | "etalon" => return Ok(ParsedProfileTarget::Profile(Profile::Chrome157)),
+        "firefox" | "ff" => return Ok(ParsedProfileTarget::Profile(Profile::Firefox162)),
+        "firefox_android" | "firefox-android" | "ff_android" | "ff-android" => {
+            return Ok(ParsedProfileTarget::Profile(Profile::FirefoxAndroid135));
         }
-        Some("chrome_154" | "chrome154") => {
-            EmulationChoice::Fixed(Profile::Chrome154, host_platform())
+        "firefox_private" | "firefox-private" | "ff_private" | "ff-private" => {
+            return Ok(ParsedProfileTarget::Profile(Profile::FirefoxPrivate136));
         }
-        Some("chrome_137" | "chrome137") => {
-            EmulationChoice::Fixed(Profile::Chrome137, host_platform())
+        "safari" => return Ok(ParsedProfileTarget::Profile(Profile::Safari26_4)),
+        "safari_ios" | "safari-ios" | "ios_safari" | "ios-safari" => {
+            return Ok(ParsedProfileTarget::Profile(Profile::SafariIos26_2));
         }
-        Some("firefox" | "firefox_152" | "firefox152") => {
-            EmulationChoice::Fixed(Profile::Firefox152, host_platform())
+        "safari_ipad" | "safari-ipad" | "ipad_safari" | "ipad-safari" => {
+            return Ok(ParsedProfileTarget::Profile(Profile::SafariIpad26_2));
         }
-        Some("firefox_136" | "firefox136") => {
-            EmulationChoice::Fixed(Profile::Firefox136, host_platform())
+        "edge" | "edg" => return Ok(ParsedProfileTarget::Profile(Profile::Edge148)),
+        "opera" => return Ok(ParsedProfileTarget::Profile(Profile::Opera131)),
+        "okhttp" | "okhttp5" | "okhttp_5" | "okhttp-5" | "okhttp_5.0" | "okhttp5.0" => {
+            return Ok(ParsedProfileTarget::Profile(Profile::OkHttp5));
         }
-        Some("safari" | "safari_26" | "safari26") => {
-            EmulationChoice::Fixed(Profile::Safari26, Platform::MacOS)
+        "okhttp4" | "okhttp_4" | "okhttp-4" => {
+            return Ok(ParsedProfileTarget::Profile(Profile::OkHttp4_12));
         }
-        Some("safari_26.4" | "safari26.4" | "safari_26_4" | "safari264") => {
-            EmulationChoice::Fixed(Profile::Safari26_4, Platform::MacOS)
+        "okhttp3" | "okhttp_3" | "okhttp-3" => {
+            return Ok(ParsedProfileTarget::Profile(Profile::OkHttp3_14));
         }
-        Some("edge" | "edge_148" | "edge148") => {
-            EmulationChoice::Fixed(Profile::Edge148, host_platform())
+        "weighted" | "weighted-random" | "weighted_random" => {
+            return Ok(ParsedProfileTarget::WeightedRandom);
         }
-        Some("edge_137" | "edge137") => {
-            EmulationChoice::Fixed(Profile::Edge137, host_platform())
+        "random" | "rand" | "uniform" | "uniform-random" | "uniform_random" => {
+            return Ok(ParsedProfileTarget::UniformRandom);
         }
-        Some("opera" | "opera_131" | "opera131") => {
-            EmulationChoice::Fixed(Profile::Opera131, host_platform())
+        _ => {}
+    }
+
+    let snake = lower.replace('-', "_");
+    for &variant in Profile::VARIANTS {
+        if variant.as_str().eq_ignore_ascii_case(&lower)
+            || variant.as_str().eq_ignore_ascii_case(&snake)
+        {
+            return Ok(ParsedProfileTarget::Profile(variant));
         }
-        Some("okhttp" | "okhttp_5" | "okhttp5") => {
-            EmulationChoice::Fixed(Profile::OkHttp5, Platform::Android)
+    }
+
+    let wanted_compact = compact_profile_key(&lower);
+    for &variant in Profile::VARIANTS {
+        if compact_profile_key(variant.as_str()) == wanted_compact {
+            return Ok(ParsedProfileTarget::Profile(variant));
         }
-        Some("weighted" | "weighted-random" | "weighted_random") => EmulationChoice::WeightedRandom,
-        Some("random" | "rand") => EmulationChoice::UniformRandom,
-        Some(_) => EmulationChoice::Fixed(Profile::Chrome157, host_platform()),
+    }
+
+    Err(format!(
+        "unknown emulation profile '{trimmed}'. Run `wreq --list-profiles` to see all {} available profiles (e.g. chrome_157, okhttp_5, okhttp_4.12, okhttp_3.14, firefox_162, safari_26.4, safari_ios_26.2, edge_148, opera_131, weighted, random)",
+        Profile::VARIANTS.len()
+    ))
+}
+
+fn classify_emulation_spec(
+    explicit_profile: Option<&str>,
+    explicit_platform: Option<&str>,
+) -> Result<EmulationChoice, String> {
+    let mut inline_platform: Option<Platform> = None;
+    let profile_part = if let Some(raw) = explicit_profile {
+        let trimmed = raw.trim();
+        if let Some((prof, plat)) = trimmed.split_once('@').or_else(|| trimmed.split_once(':')) {
+            inline_platform = Some(parse_platform(plat)?);
+            Some(prof)
+        } else {
+            Some(trimmed)
+        }
+    } else {
+        None
+    };
+
+    let cli_platform = match explicit_platform {
+        Some(p) => Some(parse_platform(p)?),
+        None => None,
+    };
+    let chosen_platform = cli_platform.or(inline_platform);
+
+    match profile_part {
+        None => Ok(EmulationChoice::Fixed(
+            Profile::Chrome157,
+            chosen_platform.unwrap_or_else(host_platform),
+        )),
+        Some(prof_str) => match parse_profile_name(prof_str)? {
+            ParsedProfileTarget::Profile(profile) => {
+                let platform =
+                    chosen_platform.unwrap_or_else(|| default_platform_for_profile(profile));
+                Ok(EmulationChoice::Fixed(profile, platform))
+            }
+            ParsedProfileTarget::WeightedRandom => {
+                Ok(EmulationChoice::WeightedRandom(chosen_platform))
+            }
+            ParsedProfileTarget::UniformRandom => {
+                Ok(EmulationChoice::UniformRandom(chosen_platform))
+            }
+        },
     }
 }
 
+#[cfg(test)]
 fn select_profile(explicit: Option<&str>) -> (Profile, Platform) {
-    match classify_emulation(explicit) {
+    match classify_emulation_spec(explicit, None).expect("valid emulation profile") {
         EmulationChoice::Fixed(profile, platform) => (profile, platform),
-        EmulationChoice::WeightedRandom | EmulationChoice::UniformRandom => {
-            (Profile::Chrome157, host_platform())
+        EmulationChoice::WeightedRandom(plat) | EmulationChoice::UniformRandom(plat) => {
+            (Profile::Chrome157, plat.unwrap_or_else(host_platform))
         }
     }
 }
 
-fn resolve_emulation(explicit: Option<&str>) -> Emulation {
-    match classify_emulation(explicit) {
+fn resolve_emulation_spec(
+    explicit_profile: Option<&str>,
+    explicit_platform: Option<&str>,
+) -> Result<(EmulationChoice, Emulation), String> {
+    let choice = classify_emulation_spec(explicit_profile, explicit_platform)?;
+    let emu = match choice {
         EmulationChoice::Fixed(profile, platform) => Emulation::builder()
             .profile(profile)
             .platform(platform)
             .build(),
-        EmulationChoice::WeightedRandom => Emulation::weighted_random(),
-        EmulationChoice::UniformRandom => Emulation::random(),
+        EmulationChoice::WeightedRandom(None) => Emulation::weighted_random(),
+        EmulationChoice::WeightedRandom(Some(platform)) => {
+            let base = Emulation::weighted_random();
+            Emulation::builder()
+                .profile(base.profile())
+                .platform(platform)
+                .build()
+        }
+        EmulationChoice::UniformRandom(None) => Emulation::random(),
+        EmulationChoice::UniformRandom(Some(platform)) => {
+            let base = Emulation::random();
+            Emulation::builder()
+                .profile(base.profile())
+                .platform(platform)
+                .build()
+        }
+    };
+    Ok((choice, emu))
+}
+
+#[cfg(test)]
+fn resolve_emulation(explicit: Option<&str>) -> Emulation {
+    resolve_emulation_spec(explicit, None)
+        .expect("valid emulation spec")
+        .1
+}
+
+fn print_profiles_list() {
+    let mut chrome = Vec::new();
+    let mut okhttp = Vec::new();
+    let mut firefox = Vec::new();
+    let mut safari = Vec::new();
+    let mut edge = Vec::new();
+    let mut opera = Vec::new();
+
+    for &p in Profile::VARIANTS {
+        let name = p.as_str();
+        if name.starts_with("chrome_") {
+            chrome.push(name);
+        } else if name.starts_with("okhttp_") {
+            okhttp.push(name);
+        } else if name.starts_with("firefox_") {
+            firefox.push(name);
+        } else if name.starts_with("safari_") {
+            safari.push(name);
+        } else if name.starts_with("edge_") {
+            edge.push(name);
+        } else if name.starts_with("opera_") {
+            opera.push(name);
+        }
     }
+
+    println!(
+        "wreq {} — {} built-in emulation profiles + 2 dynamic modes",
+        env!("CARGO_PKG_VERSION"),
+        Profile::VARIANTS.len()
+    );
+    println!();
+    println!("Default (when -e is omitted):");
+    println!(
+        "  chrome_157 on {} (with full TLS/HTTP2/HTTP3 + Client Hints + header ordering)",
+        platform_name(host_platform())
+    );
+    println!();
+    println!("Chrome ({}):", chrome.len());
+    println!("  Aliases : chrome, default -> chrome_157");
+    println!("  Profiles: {}", chrome.join(", "));
+    println!();
+    println!("OkHttp / Android ({}):", okhttp.len());
+    println!("  Aliases : okhttp, okhttp5 -> okhttp_5 | okhttp4 -> okhttp_4.12 | okhttp3 -> okhttp_3.14");
+    println!("  Profiles: {}", okhttp.join(", "));
+    println!();
+    println!("Firefox ({}):", firefox.len());
+    println!("  Aliases : firefox -> firefox_162 | firefox_android -> firefox_android_135 | firefox_private -> firefox_private_136");
+    println!("  Profiles: {}", firefox.join(", "));
+    println!();
+    println!("Safari / iOS / iPadOS ({}):", safari.len());
+    println!("  Aliases : safari -> safari_26.4 | safari_ios -> safari_ios_26.2 | safari_ipad -> safari_ipad_26.2");
+    println!("  Profiles: {}", safari.join(", "));
+    println!();
+    println!("Edge ({}):", edge.len());
+    println!("  Aliases : edge -> edge_148");
+    println!("  Profiles: {}", edge.join(", "));
+    println!();
+    println!("Opera ({}):", opera.len());
+    println!("  Aliases : opera -> opera_131");
+    println!("  Profiles: {}", opera.join(", "));
+    println!();
+    println!("Dynamic selection:");
+    println!("  weighted (StatCounter real-world market share) | random (uniform across all profiles)");
+    println!();
+    println!(
+        "Platforms (-p / --platform or -e <profile>@<platform>): {}",
+        Platform::VARIANTS
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -578,9 +795,31 @@ struct StealthHeaderPreserver {
 
 const CHROME_H2_NAV_ORDER: &[&str] = &[
     "cache-control",
+    "device-memory",
+    "sec-ch-device-memory",
+    "dpr",
+    "sec-ch-dpr",
+    "viewport-width",
+    "sec-ch-viewport-width",
+    "sec-ch-viewport-height",
+    "rtt",
+    "downlink",
+    "ect",
     "sec-ch-ua",
     "sec-ch-ua-mobile",
+    "sec-ch-ua-full-version",
+    "sec-ch-ua-arch",
     "sec-ch-ua-platform",
+    "sec-ch-ua-platform-version",
+    "sec-ch-ua-model",
+    "sec-ch-ua-bitness",
+    "sec-ch-ua-wow64",
+    "sec-ch-ua-full-version-list",
+    "sec-ch-ua-form-factors",
+    "sec-ch-prefers-color-scheme",
+    "sec-ch-prefers-reduced-motion",
+    "sec-ch-prefers-reduced-transparency",
+    "save-data",
     "upgrade-insecure-requests",
     "user-agent",
     "accept",
@@ -597,7 +836,29 @@ const CHROME_H2_NAV_ORDER: &[&str] = &[
 
 const CHROME_H2_CORS_ORDER: &[&str] = &[
     "content-length",
+    "device-memory",
+    "sec-ch-device-memory",
+    "dpr",
+    "sec-ch-dpr",
+    "viewport-width",
+    "sec-ch-viewport-width",
+    "sec-ch-viewport-height",
+    "rtt",
+    "downlink",
+    "ect",
+    "sec-ch-ua-full-version",
+    "sec-ch-ua-arch",
     "sec-ch-ua-platform",
+    "sec-ch-ua-platform-version",
+    "sec-ch-ua-model",
+    "sec-ch-ua-bitness",
+    "sec-ch-ua-wow64",
+    "sec-ch-ua-full-version-list",
+    "sec-ch-ua-form-factors",
+    "sec-ch-prefers-color-scheme",
+    "sec-ch-prefers-reduced-motion",
+    "sec-ch-prefers-reduced-transparency",
+    "save-data",
     "authorization",
     "user-agent",
     "sec-ch-ua",
@@ -664,9 +925,34 @@ const CHROME_H1_NAV_ORDER: &[(&str, &[u8])] = &[
     ("host", b"Host"),
     ("connection", b"Connection"),
     ("cache-control", b"Cache-Control"),
+    ("device-memory", b"Device-Memory"),
+    ("sec-ch-device-memory", b"sec-ch-device-memory"),
+    ("dpr", b"DPR"),
+    ("sec-ch-dpr", b"sec-ch-dpr"),
+    ("viewport-width", b"Viewport-Width"),
+    ("sec-ch-viewport-width", b"sec-ch-viewport-width"),
+    ("sec-ch-viewport-height", b"sec-ch-viewport-height"),
+    ("rtt", b"RTT"),
+    ("downlink", b"Downlink"),
+    ("ect", b"ECT"),
     ("sec-ch-ua", b"sec-ch-ua"),
     ("sec-ch-ua-mobile", b"sec-ch-ua-mobile"),
+    ("sec-ch-ua-full-version", b"sec-ch-ua-full-version"),
+    ("sec-ch-ua-arch", b"sec-ch-ua-arch"),
     ("sec-ch-ua-platform", b"sec-ch-ua-platform"),
+    ("sec-ch-ua-platform-version", b"sec-ch-ua-platform-version"),
+    ("sec-ch-ua-model", b"sec-ch-ua-model"),
+    ("sec-ch-ua-bitness", b"sec-ch-ua-bitness"),
+    ("sec-ch-ua-wow64", b"sec-ch-ua-wow64"),
+    ("sec-ch-ua-full-version-list", b"sec-ch-ua-full-version-list"),
+    ("sec-ch-ua-form-factors", b"sec-ch-ua-form-factors"),
+    ("sec-ch-prefers-color-scheme", b"sec-ch-prefers-color-scheme"),
+    ("sec-ch-prefers-reduced-motion", b"sec-ch-prefers-reduced-motion"),
+    (
+        "sec-ch-prefers-reduced-transparency",
+        b"sec-ch-prefers-reduced-transparency",
+    ),
+    ("save-data", b"Save-Data"),
     ("upgrade-insecure-requests", b"Upgrade-Insecure-Requests"),
     ("user-agent", b"User-Agent"),
     ("accept", b"Accept"),
@@ -684,7 +970,32 @@ const CHROME_H1_CORS_ORDER: &[(&str, &[u8])] = &[
     ("host", b"Host"),
     ("connection", b"Connection"),
     ("content-length", b"Content-Length"),
+    ("device-memory", b"Device-Memory"),
+    ("sec-ch-device-memory", b"sec-ch-device-memory"),
+    ("dpr", b"DPR"),
+    ("sec-ch-dpr", b"sec-ch-dpr"),
+    ("viewport-width", b"Viewport-Width"),
+    ("sec-ch-viewport-width", b"sec-ch-viewport-width"),
+    ("sec-ch-viewport-height", b"sec-ch-viewport-height"),
+    ("rtt", b"RTT"),
+    ("downlink", b"Downlink"),
+    ("ect", b"ECT"),
+    ("sec-ch-ua-full-version", b"sec-ch-ua-full-version"),
+    ("sec-ch-ua-arch", b"sec-ch-ua-arch"),
     ("sec-ch-ua-platform", b"sec-ch-ua-platform"),
+    ("sec-ch-ua-platform-version", b"sec-ch-ua-platform-version"),
+    ("sec-ch-ua-model", b"sec-ch-ua-model"),
+    ("sec-ch-ua-bitness", b"sec-ch-ua-bitness"),
+    ("sec-ch-ua-wow64", b"sec-ch-ua-wow64"),
+    ("sec-ch-ua-full-version-list", b"sec-ch-ua-full-version-list"),
+    ("sec-ch-ua-form-factors", b"sec-ch-ua-form-factors"),
+    ("sec-ch-prefers-color-scheme", b"sec-ch-prefers-color-scheme"),
+    ("sec-ch-prefers-reduced-motion", b"sec-ch-prefers-reduced-motion"),
+    (
+        "sec-ch-prefers-reduced-transparency",
+        b"sec-ch-prefers-reduced-transparency",
+    ),
+    ("save-data", b"Save-Data"),
     ("authorization", b"Authorization"),
     ("user-agent", b"User-Agent"),
     ("sec-ch-ua", b"sec-ch-ua"),
@@ -752,7 +1063,7 @@ const OKHTTP_H1_ORDER: &[(&str, &[u8])] = &[
 ];
 
 fn title_case_header_name(name: &str) -> Vec<u8> {
-    if name.starts_with("sec-ch-ua") {
+    if name.starts_with("sec-ch-") {
         return name.as_bytes().to_vec();
     }
     let mut out = Vec::with_capacity(name.len());
@@ -998,18 +1309,18 @@ fn format_error_line(msg: &str) -> String {
     format!("wreq: {msg}")
 }
 
-fn banner(args: &Args, emulation: &wreq::Emulation) {
-    let active_desc = match classify_emulation(args.emulation.as_deref()) {
+fn banner(args: &Args, choice: EmulationChoice, emulation: &wreq::Emulation) {
+    let active_desc = match choice {
         EmulationChoice::Fixed(profile, platform) => {
             let name = profile_label(&profile);
-            let source = if args.emulation.is_none() {
+            let source = if args.emulation.is_none() && args.platform.is_none() {
                 "default"
             } else {
-                "-e override"
+                "-e/-p override"
             };
             format!("{} on {}   [{}]", name, platform_name(platform), source)
         }
-        EmulationChoice::WeightedRandom => {
+        EmulationChoice::WeightedRandom(_) => {
             let ua = emulation
                 .headers
                 .get(wreq::header::USER_AGENT)
@@ -1017,7 +1328,7 @@ fn banner(args: &Args, emulation: &wreq::Emulation) {
                 .unwrap_or("weighted-random");
             format!("weighted-random (StatCounter market share)   [UA: {ua}]")
         }
-        EmulationChoice::UniformRandom => {
+        EmulationChoice::UniformRandom(_) => {
             let ua = emulation
                 .headers
                 .get(wreq::header::USER_AGENT)
@@ -1027,22 +1338,26 @@ fn banner(args: &Args, emulation: &wreq::Emulation) {
         }
     };
     println!(
-        "wreq {} — stealth HTTP client (browser TLS, HTTP/2 & HTTP/3 impersonation)",
+        "wreq {} — stealth HTTP client (browser & OkHttp TLS, HTTP/2 & HTTP/3 impersonation)",
         env!("CARGO_PKG_VERSION")
     );
     println!();
     println!("  Active fingerprint : {}", active_desc);
     println!("  Default behavior   : Acts identically to real Chrome 157 on this OS.");
     println!("                       Sends full Chrome headers & header order (User-Agent,");
-    println!("                       Sec-CH-UA*, Sec-Fetch-*, Accept* with image/jxl, etc.),");
-    println!("                       context-aware navigation vs CORS/fetch headers, HTTP/1.1");
-    println!("                       Title-Case preservation, Chrome TLS ClientHello (with");
-    println!("                       Chromium Trust Anchor IDs), HTTP/2 frames, and HTTP/3");
-    println!("                       over QUIC (--http3). Follows redirects & persists cookies.");
-    println!("  Overrides          : Do not pass -e on Windows — Chrome 157 is already active.");
-    println!("                       Flags like -A, -H, --http1.1, --http3, --mode, --tlsv1.2,");
-    println!("                       --raw, -nf, --doh override the corresponding Chrome default");
-    println!("                       only when passed explicitly.");
+    println!("                       Sec-CH-UA* + Accept-CH/Critical-CH, Sec-Fetch-*, Accept*");
+    println!("                       with image/jxl), context-aware navigation vs CORS/fetch");
+    println!("                       headers, HTTP/1.1 Title-Case preservation, Chrome TLS");
+    println!("                       ClientHello (with Chromium Trust Anchor IDs & session");
+    println!("                       ticket resumption), HTTP/2 frames, and HTTP/3 over QUIC");
+    println!("                       (--http3). Follows redirects & persists cookies.");
+    println!(
+        "  Profiles & OS      : {} built-in profiles (chrome_100..157, okhttp_3.9..okhttp_5,",
+        Profile::VARIANTS.len()
+    );
+    println!("                       firefox_109..162, safari_15.3..26.4, safari_ios_*, edge_*,");
+    println!("                       opera_*, weighted, random) across windows/macos/linux/android/ios.");
+    println!("                       Run `wreq --list-profiles` to inspect all profiles.");
     println!();
     println!("  Usage: wreq [OPTIONS] <URL>      Help: wreq --help");
 }
@@ -1574,6 +1889,11 @@ fn decompress_http3_body(
     }
 }
 
+fn canonical_udp_addr(addr: SocketAddr) -> Option<SocketAddr> {
+    let ip = addr.ip().to_canonical();
+    (!ip.is_unspecified() && addr.port() != 0).then(|| SocketAddr::new(ip, addr.port()))
+}
+
 async fn resolve_http3_target_addrs(
     host: &str,
     port: u16,
@@ -1586,7 +1906,7 @@ async fn resolve_http3_target_addrs(
     {
         let addrs: Vec<SocketAddr> = pinned
             .iter()
-            .map(|sa| SocketAddr::new(sa.ip(), port))
+            .filter_map(|sa| canonical_udp_addr(SocketAddr::new(sa.ip(), port)))
             .collect();
         if !addrs.is_empty() {
             return Ok(addrs);
@@ -1595,7 +1915,10 @@ async fn resolve_http3_target_addrs(
 
     let trimmed = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Ok(vec![SocketAddr::new(ip, port)]);
+        if let Some(addr) = canonical_udp_addr(SocketAddr::new(ip, port)) {
+            return Ok(vec![addr]);
+        }
+        return Err(format!("invalid or unspecified target address '{host}:{port}'").into());
     }
 
     if let Some(resolver) = doh {
@@ -1606,7 +1929,7 @@ async fn resolve_http3_target_addrs(
             .await
             .map_err(|e| format!("DoH lookup failed for '{host}': {e}"))?;
         let addrs: Vec<SocketAddr> = resolved
-            .map(|sa| SocketAddr::new(sa.ip(), port))
+            .filter_map(|sa| canonical_udp_addr(SocketAddr::new(sa.ip(), port)))
             .collect();
         if !addrs.is_empty() {
             return Ok(addrs);
@@ -1616,6 +1939,7 @@ async fn resolve_http3_target_addrs(
     let addrs: Vec<SocketAddr> = (trimmed, port)
         .to_socket_addrs()
         .map_err(|e| format!("DNS resolution failed for '{host}:{port}': {e}"))?
+        .filter_map(canonical_udp_addr)
         .collect();
     if addrs.is_empty() {
         return Err(format!("no addresses resolved for '{host}:{port}'").into());
@@ -2271,10 +2595,22 @@ where
 
 #[tokio::main(flavor = "current_thread")]
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    let mut emulation = resolve_emulation(args.emulation.as_deref()).into_emulation();
+    if args.list_profiles {
+        print_profiles_list();
+        return Ok(());
+    }
+
+    let (emulation_choice, emulation_cfg) =
+        resolve_emulation_spec(args.emulation.as_deref(), args.platform.as_deref())?;
+    let client_hints_cfg = if !args.no_client_hints {
+        Hints::from_emulation(&emulation_cfg)
+    } else {
+        None
+    };
+    let mut emulation = emulation_cfg.into_emulation();
 
     let Some(mut url) = args.url.clone() else {
-        banner(&args, &emulation);
+        banner(&args, emulation_choice, &emulation);
         return Ok(());
     };
 
@@ -2369,6 +2705,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         .layer(PreserveHeaderLayer {
             preserver: preserver.clone(),
         });
+    if let Some(ref hints) = client_hints_cfg {
+        builder = builder.layer(ClientHintsLayer::new(hints.clone()));
+    }
 
     if let Some(ref ua) = args.user_agent {
         builder = builder.user_agent(ua.as_str());
@@ -2498,6 +2837,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             Some(n) => RedirectPolicy::limited(n),
             None => RedirectPolicy::limited(10),
         }
+    };
+    let redirect_policy = if client_hints_cfg.is_some() {
+        client_hints::redirect(redirect_policy)
+    } else {
+        redirect_policy
     };
     builder = builder
         .redirect(redirect_policy)
@@ -3502,5 +3846,235 @@ mod tests {
             args.local_address,
             Some("127.0.0.1".parse::<IpAddr>().unwrap())
         );
+    }
+
+    #[test]
+    fn test_all_147_profiles_and_platforms_supported_and_unknown_rejected() {
+        assert!(Profile::VARIANTS.len() >= 147);
+
+        // Every single Profile::VARIANTS entry must resolve without fallback to Chrome157
+        for &variant in Profile::VARIANTS {
+            let (choice, emu_cfg) =
+                resolve_emulation_spec(Some(variant.as_str()), None).unwrap();
+            match choice {
+                EmulationChoice::Fixed(resolved_profile, _) => {
+                    assert_eq!(resolved_profile, variant);
+                }
+                other => panic!("expected Fixed for {}, got {other:?}", variant.as_str()),
+            }
+            assert_eq!(emu_cfg.profile(), variant);
+            let native = emu_cfg.into_emulation();
+            assert!(native.tls_options.is_some());
+            assert!(!native.headers.is_empty());
+        }
+
+        // All 8 OkHttp Android profiles + aliases
+        for (input, expected_profile, expected_ua_substr) in [
+            ("okhttp_3.9", Profile::OkHttp3_9, "okhttp/3.9"),
+            ("okhttp_3.11", Profile::OkHttp3_11, "OkHttp/3.11.0"),
+            ("okhttp_3.13", Profile::OkHttp3_13, "OkHttp/3.13.0"),
+            ("okhttp_3.14", Profile::OkHttp3_14, "OkHttp/3.14.0"),
+            ("okhttp3", Profile::OkHttp3_14, "OkHttp/3.14.0"),
+            ("okhttp_4.9", Profile::OkHttp4_9, "OkHttp/4.9"),
+            ("okhttp_4.10", Profile::OkHttp4_10, "OkHttp/4.10.0"),
+            ("okhttp_4.12", Profile::OkHttp4_12, "okhttp/4.12.0"),
+            ("okhttp4", Profile::OkHttp4_12, "okhttp/4.12.0"),
+            ("okhttp_5", Profile::OkHttp5, "OkHttp/5.0.0-alpha2"),
+            ("okhttp5", Profile::OkHttp5, "OkHttp/5.0.0-alpha2"),
+            ("okhttp", Profile::OkHttp5, "OkHttp/5.0.0-alpha2"),
+        ] {
+            let (choice, emu_cfg) = resolve_emulation_spec(Some(input), None).unwrap();
+            assert_eq!(choice, EmulationChoice::Fixed(expected_profile, Platform::Android));
+            let native = emu_cfg.into_emulation();
+            let ua = native
+                .headers
+                .get(http::header::USER_AGENT)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(
+                ua.contains(expected_ua_substr),
+                "profile {input} UA '{ua}' missing '{expected_ua_substr}'"
+            );
+            assert_eq!(detect_browser_family(&native), BrowserFamily::OkHttp);
+        }
+
+        // New Chrome 155, 156, 157 and Firefox 154, 155, 162 profiles + inline @platform
+        let (c155, emu155) = resolve_emulation_spec(Some("chrome_155@android"), None).unwrap();
+        assert_eq!(c155, EmulationChoice::Fixed(Profile::Chrome155, Platform::Android));
+        assert!(Hints::from_emulation(&emu155).is_some());
+
+        let (c156, emu156) = resolve_emulation_spec(Some("chrome_156"), Some("linux")).unwrap();
+        assert_eq!(c156, EmulationChoice::Fixed(Profile::Chrome156, Platform::Linux));
+        assert!(Hints::from_emulation(&emu156).is_some());
+
+        // Firefox on Android HTTP/2 settings (wreq-util PR #155: 4096 header_table_size, 32768 initial_window_size)
+        let (_, ff_android_cfg) =
+            resolve_emulation_spec(Some("firefox_162@android"), None).unwrap();
+        let ff_android_emu = ff_android_cfg.into_emulation();
+        let ff_h2 = ff_android_emu.http2_options.unwrap();
+        assert_eq!(ff_h2.header_table_size, Some(4096));
+        assert_eq!(ff_h2.initial_window_size, Some(32768));
+
+        // Unknown profile or platform must return Err (never silently fallback to Chrome 157)
+        assert!(resolve_emulation_spec(Some("nonexistent_browser_999"), None).is_err());
+        assert!(resolve_emulation_spec(Some("chrome_157"), Some("symbian")).is_err());
+        assert!(resolve_emulation_spec(Some("chrome_157@beos"), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_wire_http1_okhttp_android_headers_and_order() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://127.0.0.1:{}/mobile/ping", addr.port());
+
+        let (_, emu_cfg) = resolve_emulation_spec(Some("okhttp_4.12"), None).unwrap();
+        let emu = emu_cfg.into_emulation();
+        let family = detect_browser_family(&emu);
+        assert_eq!(family, BrowserFamily::OkHttp);
+
+        let preserver = StealthHeaderPreserver::new(family, RequestContext::Navigate, &[]);
+        let client = Client::builder()
+            .emulation(emu)
+            .layer(PreserveHeaderLayer { preserver })
+            .http1_only()
+            .no_proxy()
+            .build()
+            .unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            String::from_utf8(raw).unwrap()
+        });
+
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), wreq::StatusCode::OK);
+        let raw_req = server_task.await.unwrap();
+
+        let header_lines: Vec<(&str, &str)> = raw_req
+            .split("\r\n")
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+            .map(|line| {
+                let (k, v) = line.split_once(':').unwrap();
+                (k, v.trim())
+            })
+            .collect();
+        let names: Vec<&str> = header_lines.iter().map(|(k, _)| *k).collect();
+
+        assert_eq!(
+            names,
+            vec![
+                "Accept",
+                "Accept-Language",
+                "Host",
+                "Connection",
+                "Accept-Encoding",
+                "User-Agent",
+            ]
+        );
+        assert!(header_lines.contains(&("Connection", "Keep-Alive")));
+        assert!(header_lines.contains(&("User-Agent", "okhttp/4.12.0")));
+    }
+
+    #[tokio::test]
+    async fn test_client_hints_layer_critical_ch_and_header_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+
+        let server_task = tokio::spawn(async move {
+            let mut recorded = Vec::new();
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                recorded.push(String::from_utf8(raw).unwrap());
+                if i == 0 {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nAccept-CH: Sec-CH-UA-Full-Version-List, Sec-CH-UA-Arch\r\nCritical-CH: Sec-CH-UA-Full-Version-List\r\nContent-Length: 2\r\nConnection: close\r\n\r\n1st",
+                        )
+                        .await;
+                } else {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                }
+            }
+            recorded
+        });
+
+        let (_, emu_cfg) = resolve_emulation_spec(Some("chrome_157"), None).unwrap();
+        let hints = Hints::from_emulation(&emu_cfg).unwrap();
+        let emu = emu_cfg.into_emulation();
+        let preserver = StealthHeaderPreserver::new(
+            BrowserFamily::Chromium,
+            RequestContext::Navigate,
+            &[],
+        );
+        let client = Client::builder()
+            .emulation(emu)
+            .layer(PreserveHeaderLayer { preserver })
+            .layer(ClientHintsLayer::new(hints))
+            .redirect(client_hints::redirect(RedirectPolicy::limited(10)))
+            .http1_only()
+            .no_proxy()
+            .build()
+            .unwrap();
+
+        let resp = client
+            .get(format!("http://127.0.0.1:{}/ch", addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), wreq::StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        let requests = server_task.await.unwrap();
+        assert!(!requests[0].contains("sec-ch-ua-full-version-list:"));
+        assert!(
+            requests[1].contains("sec-ch-ua-full-version-list:")
+                && requests[1].contains("\"Google Chrome\";v=\"157.0.8130.50\""),
+            "restarted request missing full version list hint: {}",
+            requests[1]
+        );
+        assert!(requests[1].contains("sec-ch-ua-arch:"));
     }
 }
