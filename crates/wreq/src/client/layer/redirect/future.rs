@@ -6,6 +6,7 @@ use std::{
     task::{Context, Poll, ready},
 };
 
+use bytes::Buf;
 use futures_util::future::Either;
 use http::{
     HeaderMap, Method, Request, Response, StatusCode, Uri,
@@ -37,8 +38,8 @@ const MAX_REDIRECT_DRAIN_BYTES: usize = 256 * 1024;
 
 /// State held while draining a bounded redirect response body before issuing
 /// the follow-up request.
-struct Draining<B> {
-    body: B,
+struct Draining<Response> {
+    res: Response,
     remaining: usize,
     next: Request<Body>,
 }
@@ -62,7 +63,7 @@ pin_project! {
             #[pin]
             future: Either<S::Future, Oneshot<S, Request<Body>>>,
             pending_future: Option<Pending<S::Response>>,
-            draining: Option<Draining<<S::Response as IntoParts>::Body>>,
+            draining: Option<Draining<S::Response>>,
             service: S,
             policy: FollowRedirectPolicy,
             request: Request<()>,
@@ -76,19 +77,12 @@ pin_project! {
     }
 }
 
-pub trait IntoParts {
-    type Body;
-}
-
-impl<B> IntoParts for Response<B> {
-    type Body = B;
-}
-
 impl<S, B> Future for ResponseFuture<S>
 where
     S: Service<Request<Body>, Response = Response<B>> + Clone,
     S::Error: From<BoxError>,
     B: HttpBody + Unpin,
+    B::Data: Buf,
 {
     type Output = Result<Response<B>, S::Error>;
 
@@ -107,11 +101,11 @@ where
                 // If we are draining the previous 3xx response body to preserve
                 // HTTP/1.1 keep-alive connection reuse, finish or abandon that first.
                 if let Some(mut state) = draining.take() {
-                    if poll_drain_body(&mut state.body, &mut state.remaining, cx).is_pending() {
+                    if poll_drain_body(state.res.body_mut(), &mut state.remaining, cx).is_pending() {
                         *draining = Some(state);
                         return Poll::Pending;
                     }
-                    drop(state.body);
+                    drop(state.res);
                     future.set(Either::Right(Oneshot::new(service.clone(), state.next)));
                 }
 
@@ -250,6 +244,7 @@ where
 fn poll_drain_body<B>(body: &mut B, remaining: &mut usize, cx: &mut Context<'_>) -> Poll<()>
 where
     B: HttpBody + Unpin,
+    B::Data: Buf,
 {
     if body.is_end_stream() {
         return Poll::Ready(());
@@ -264,10 +259,11 @@ where
         match Pin::new(&mut *body).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
-                    if data.len() > *remaining {
+                    let len = data.remaining();
+                    if len > *remaining {
                         return Poll::Ready(());
                     }
-                    *remaining -= data.len();
+                    *remaining -= len;
                 }
             }
             Poll::Ready(None | Some(Err(_))) => return Poll::Ready(()),
@@ -310,7 +306,7 @@ where
 {
     action: Action,
     future: &'a mut RedirectFuturePin<'a, S>,
-    draining: &'a mut Option<Draining<B>>,
+    draining: &'a mut Option<Draining<Response<B>>>,
     service: &'a S,
     policy: &'a mut FollowRedirectPolicy,
     request: &'a mut Request<()>,
@@ -322,12 +318,13 @@ where
 
 fn handle_action<S, B>(
     cx: &mut Context<'_>,
-    redirect: RedirectAction<'_, S, B>,
+    mut redirect: RedirectAction<'_, S, B>,
 ) -> Poll<Result<Response<B>, S::Error>>
 where
     S: Service<Request<Body>, Response = Response<B>> + Clone,
     S::Error: From<BoxError>,
     B: HttpBody + Unpin,
+    B::Data: Buf,
 {
     match redirect.action {
         Action::Follow => {
@@ -339,17 +336,16 @@ where
             redirect.body_repr.try_clone_from(&redirect.body);
 
             let next = redirect.request.clone().map(|_| redirect.body);
-            let mut res_body = redirect.res.into_body();
             let mut remaining = MAX_REDIRECT_DRAIN_BYTES;
-            if poll_drain_body(&mut res_body, &mut remaining, cx).is_pending() {
+            if poll_drain_body(redirect.res.body_mut(), &mut remaining, cx).is_pending() {
                 *redirect.draining = Some(Draining {
-                    body: res_body,
+                    res: redirect.res,
                     remaining,
                     next,
                 });
                 return Poll::Pending;
             }
-            drop(res_body);
+            drop(redirect.res);
 
             redirect
                 .future

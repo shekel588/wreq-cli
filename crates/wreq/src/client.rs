@@ -28,16 +28,28 @@ use tower::{
     util::{BoxCloneSyncService, BoxCloneSyncServiceLayer, Either, Oneshot},
 };
 
+#[cfg(any(
+    feature = "gzip",
+    feature = "zstd",
+    feature = "brotli",
+    feature = "deflate",
+))]
+use {
+    self::layer::decoder::{AcceptEncoding, DecompressionLayer},
+    tower_http::set_header::SetRequestHeader,
+};
+
 use self::{
     body::Body,
     emulate::IntoEmulation,
     future::Pending,
     layer::{
+        ClientService, MaybeDecompressionBody,
         client::HttpClient,
-        config::{ConfigService, ConfigServiceLayer},
-        redirect::{FollowRedirect, FollowRedirectLayer},
+        config::ConfigServiceLayer,
+        redirect::FollowRedirectLayer,
         retry::RetryPolicy,
-        timeout::{Timeout, TimeoutLayer, Timeouts, body::TimeoutBody},
+        timeout::{TimeoutLayer, Timeouts, body::TimeoutBody},
     },
     request::{Request, RequestBuilder},
     response::Response,
@@ -71,34 +83,6 @@ use crate::{
         trust::{CertStore, Identity},
     },
 };
-
-cfg_select! {
-    any(
-        feature = "gzip",
-        feature = "zstd",
-        feature = "brotli",
-        feature = "deflate"
-    ) => {
-        use self::layer::decoder::{AcceptEncoding, AcceptEncodingRequest, DecompressionLayer};
-
-        type MaybeAcceptEncoding<T> = AcceptEncodingRequest<T>;
-        type MaybeDecompression<T> = self::layer::decoder::Decompression<T>;
-        type MaybeDecompressionBody<T> = tower_http::decompression::DecompressionBody<T>;
-    }
-    _ => {
-        type MaybeAcceptEncoding<T> = T;
-        type MaybeDecompression<T> = T;
-        type MaybeDecompressionBody<T> = T;
-    }
-}
-
-type ClientService = Timeout<
-    ConfigService<
-        MaybeDecompression<
-            Retry<RetryPolicy, FollowRedirect<MaybeAcceptEncoding<HttpClient<Connector, Body>>>>,
-        >,
-    >,
->;
 
 type BoxedClientService = BoxCloneSyncService<
     http::Request<Body>,
@@ -572,7 +556,11 @@ impl ClientBuilder {
                 feature = "brotli",
                 feature = "deflate",
             ))]
-            let service = AcceptEncodingRequest::new(service);
+            let service = SetRequestHeader::if_not_present(
+                service,
+                http::header::ACCEPT_ENCODING,
+                config.accept_encoding,
+            );
 
             let service = ServiceBuilder::new()
                 .layer(RetryLayer::new(RetryPolicy::new(config.retry_policy)))

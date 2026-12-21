@@ -128,7 +128,7 @@ impl PartialEq<[u8]> for AlpsProtocol {
 /// AEAD selection here is independent of TLS cipher suite preferences.
 /// For NSS policies, put ECH last in [`TlsOptions::extension_permutation`]
 /// to match NSS's extension order. Other TLS settings are unchanged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EchGrease {
     /// BoringSSL's default policy: the AEAD follows the local AES hardware.
@@ -142,6 +142,15 @@ pub enum EchGrease {
     /// NSS 3.127 and later, as used by Firefox 155 onward: round the inner
     /// length up to a multiple of 32.
     Nss3127,
+}
+
+impl std::hash::Hash for EchGrease {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        if let Self::Aead(aead) = self {
+            std::mem::discriminant(aead).hash(state);
+        }
+    }
 }
 
 /// Builder for [`TlsOptions`].
