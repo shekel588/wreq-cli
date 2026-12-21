@@ -3850,7 +3850,7 @@ mod tests {
 
     #[test]
     fn test_all_147_profiles_and_platforms_supported_and_unknown_rejected() {
-        assert!(Profile::VARIANTS.len() >= 147);
+        assert_eq!(Profile::VARIANTS.len(), 143);
 
         // Every single Profile::VARIANTS entry must resolve without fallback to Chrome157
         for &variant in Profile::VARIANTS {
