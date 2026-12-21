@@ -7,10 +7,10 @@ use std::{
     },
 };
 
-use http::{Request, Response};
+use http::Request;
 use wreq::{
     header::{HeaderMap, HeaderName},
-    redirect::Policy,
+    redirect::{self, Policy},
 };
 
 use super::{
@@ -135,7 +135,7 @@ impl Report {
 }
 
 /// Swaps the hints of a hop for the ones its origin accepts.
-fn on_request(req: &mut Request<()>) {
+fn on_request(mut req: redirect::Request<'_>) {
     let Some(mut hops) = req.extensions_mut().remove::<Hops>() else {
         return;
     };
@@ -155,7 +155,7 @@ fn on_request(req: &mut Request<()>) {
 ///
 /// Like Chrome, a redirect that asks for a critical hint isn't followed — the request restarts
 /// from its first URL instead.
-fn on_response(req: &Request<()>, res: &Response<()>) -> ControlFlow<()> {
+fn on_response(req: &redirect::Request<'_>, res: &redirect::Response<'_>) -> ControlFlow<()> {
     let Some(hops) = req.extensions().get::<Hops>() else {
         return ControlFlow::Continue(());
     };
