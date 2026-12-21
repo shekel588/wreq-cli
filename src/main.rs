@@ -3914,7 +3914,7 @@ mod tests {
         let ff_android_emu = ff_android_cfg.into_emulation();
         let ff_h2 = ff_android_emu.http2_options.unwrap();
         assert_eq!(ff_h2.header_table_size, Some(4096));
-        assert_eq!(ff_h2.initial_window_size, Some(32768));
+        assert_eq!(ff_h2.initial_window_size, 32768);
 
         // Unknown profile or platform must return Err (never silently fallback to Chrome 157)
         assert!(resolve_emulation_spec(Some("nonexistent_browser_999"), None).is_err());

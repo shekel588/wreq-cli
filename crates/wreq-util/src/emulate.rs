@@ -379,9 +379,30 @@ impl Emulation {
     }
 }
 
+impl Emulation {
+    /// Returns the [`Profile`] of this [`Emulation`].
+    #[inline]
+    pub const fn profile(&self) -> Profile {
+        self.profile
+    }
+
+    /// Returns the [`Platform`] of this [`Emulation`].
+    #[inline]
+    pub const fn platform(&self) -> Platform {
+        self.platform
+    }
+}
+
 impl wreq::IntoEmulation for Emulation {
     #[inline]
     fn into_emulation(self) -> wreq::Emulation {
         self.profile.match_emulation(self)
+    }
+}
+
+impl wreq::IntoEmulation for &Emulation {
+    #[inline]
+    fn into_emulation(self) -> wreq::Emulation {
+        self.clone().into_emulation()
     }
 }
