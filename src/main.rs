@@ -411,11 +411,11 @@ fn parse_profile_name(raw: &str) -> Result<ParsedProfileTarget, String> {
         }
         "edge" | "edg" => return Ok(ParsedProfileTarget::Profile(Profile::Edge148)),
         "opera" => return Ok(ParsedProfileTarget::Profile(Profile::Opera131)),
-        "okhttp" | "okhttp5" | "okhttp_5" | "okhttp-5" | "okhttp_5.0" | "okhttp5.0" => {
-            return Ok(ParsedProfileTarget::Profile(Profile::OkHttp5));
-        }
-        "okhttp4" | "okhttp_4" | "okhttp-4" => {
+        "okhttp" | "okhttp4" | "okhttp_4" | "okhttp-4" => {
             return Ok(ParsedProfileTarget::Profile(Profile::OkHttp4_12));
+        }
+        "okhttp5" | "okhttp_5" | "okhttp-5" | "okhttp_5.0" | "okhttp5.0" => {
+            return Ok(ParsedProfileTarget::Profile(Profile::OkHttp5));
         }
         "okhttp3" | "okhttp_3" | "okhttp-3" => {
             return Ok(ParsedProfileTarget::Profile(Profile::OkHttp3_14));
@@ -584,7 +584,7 @@ fn print_profiles_list() {
     println!("  Profiles: {}", chrome.join(", "));
     println!();
     println!("OkHttp / Android ({}):", okhttp.len());
-    println!("  Aliases : okhttp, okhttp5 -> okhttp_5 | okhttp4 -> okhttp_4.12 | okhttp3 -> okhttp_3.14");
+    println!("  Aliases : okhttp, okhttp4 -> okhttp_4.12 | okhttp5 -> okhttp_5 | okhttp3 -> okhttp_3.14");
     println!("  Profiles: {}", okhttp.join(", "));
     println!();
     println!("Firefox ({}):", firefox.len());
@@ -3868,20 +3868,20 @@ mod tests {
             assert!(!native.headers.is_empty());
         }
 
-        // All 8 OkHttp Android profiles + aliases
-        for (input, expected_profile, expected_ua_substr) in [
-            ("okhttp_3.9", Profile::OkHttp3_9, "okhttp/3.9"),
-            ("okhttp_3.11", Profile::OkHttp3_11, "OkHttp/3.11.0"),
-            ("okhttp_3.13", Profile::OkHttp3_13, "OkHttp/3.13.0"),
-            ("okhttp_3.14", Profile::OkHttp3_14, "OkHttp/3.14.0"),
-            ("okhttp3", Profile::OkHttp3_14, "OkHttp/3.14.0"),
-            ("okhttp_4.9", Profile::OkHttp4_9, "OkHttp/4.9"),
-            ("okhttp_4.10", Profile::OkHttp4_10, "OkHttp/4.10.0"),
+        // All 8 OkHttp Android profiles + aliases (clean native okhttp/<version> UA)
+        for (input, expected_profile, expected_ua) in [
+            ("okhttp_3.9", Profile::OkHttp3_9, "okhttp/3.9.0"),
+            ("okhttp_3.11", Profile::OkHttp3_11, "okhttp/3.11.0"),
+            ("okhttp_3.13", Profile::OkHttp3_13, "okhttp/3.13.0"),
+            ("okhttp_3.14", Profile::OkHttp3_14, "okhttp/3.14.0"),
+            ("okhttp3", Profile::OkHttp3_14, "okhttp/3.14.0"),
+            ("okhttp_4.9", Profile::OkHttp4_9, "okhttp/4.9.0"),
+            ("okhttp_4.10", Profile::OkHttp4_10, "okhttp/4.10.0"),
             ("okhttp_4.12", Profile::OkHttp4_12, "okhttp/4.12.0"),
             ("okhttp4", Profile::OkHttp4_12, "okhttp/4.12.0"),
-            ("okhttp_5", Profile::OkHttp5, "OkHttp/5.0.0-alpha2"),
-            ("okhttp5", Profile::OkHttp5, "OkHttp/5.0.0-alpha2"),
-            ("okhttp", Profile::OkHttp5, "OkHttp/5.0.0-alpha2"),
+            ("okhttp", Profile::OkHttp4_12, "okhttp/4.12.0"),
+            ("okhttp_5", Profile::OkHttp5, "okhttp/5.0.0"),
+            ("okhttp5", Profile::OkHttp5, "okhttp/5.0.0"),
         ] {
             let (choice, emu_cfg) = resolve_emulation_spec(Some(input), None).unwrap();
             assert_eq!(choice, EmulationChoice::Fixed(expected_profile, Platform::Android));
@@ -3892,9 +3892,9 @@ mod tests {
                 .unwrap()
                 .to_str()
                 .unwrap();
-            assert!(
-                ua.contains(expected_ua_substr),
-                "profile {input} UA '{ua}' missing '{expected_ua_substr}'"
+            assert_eq!(
+                ua, expected_ua,
+                "profile {input} UA '{ua}' != '{expected_ua}'"
             );
             assert_eq!(detect_browser_family(&native), BrowserFamily::OkHttp);
         }
